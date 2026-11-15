@@ -19,6 +19,7 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { AdminSabitoSettings } from "@/components/admin/AdminSabitoSettings";
+import { DepositGatewaySettings } from "@/components/admin/DepositGatewaySettings";
 import {
   Users, ShoppingCart, CreditCard, Settings, Layers, Mail,
   FileText, LogOut, Shield, Edit2, Save, X, ToggleLeft, ToggleRight, Megaphone,
@@ -4720,6 +4721,7 @@ const AdminBonus = () => {
 
   return (
     <div className="space-y-4">
+      <DepositGatewaySettings />
       {/* Bandeau règle */}
       <div className="rounded-lg border-2 border-amber-300 bg-amber-50 p-3 text-sm flex items-start gap-3">
         <Gift size={20} className="text-amber-600 mt-0.5" />

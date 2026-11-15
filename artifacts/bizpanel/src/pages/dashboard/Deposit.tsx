@@ -31,6 +31,7 @@ interface Operator {
   ussd_code?: string;
 }
 interface Country {
+  fcfa_per_unit?: number;
   code: string;
   name: string;
   prefix?: string;
@@ -211,6 +212,7 @@ export default function Deposit() {
   const [method, setMethod] = useState<"mobile" | "crypto" | null>(() => new URLSearchParams(window.location.search).has("crypto") ? "crypto" : null);
 
   const [countries, setCountries] = useState<Country[]>([]);
+  const [gateway, setGateway] = useState<"afribapay" | "bizconnectpay">("afribapay");
   const [loadingCountries, setLoadingCountries] = useState(true);
   const [countriesError, setCountriesError] = useState<string | null>(null);
 
@@ -234,15 +236,25 @@ export default function Deposit() {
   const [amount, setAmount] = useState(0);
   const [custom, setCustom] = useState("");
   const finalAmount = custom ? Number(custom) : amount;
-  const finalAmountFcfa = toFcfa(finalAmount, profile?.country);
+  const isCard = country?.code === "XI:USD" && operator?.code === "card";
+  const selectedCurrency = operator?.currency || country?.currency;
+  const isUsdPayment = selectedCurrency === "USD";
+  const minimumAmount = isUsdPayment ? 1 : 500;
+  const paymentCurrency = getCurrencyInfo(country?.code.split(":")[0] || profile?.country, selectedCurrency);
+  const selectedRate = country?.fcfa_per_unit || paymentCurrency.fcfaPerUnit;
+  const finalAmountFcfa = Math.round(finalAmount * selectedRate);
   const isEligible = Number.isFinite(finalAmountFcfa) && finalAmountFcfa >= BONUS_THRESHOLD;
   const bonus = isEligible ? BONUS_AMOUNT : 0;
-  const { symbol: currSymbol, fcfaPerUnit } = getCurrencyInfo(profile?.country);
+  const currSymbol = selectedCurrency || paymentCurrency.symbol;
+  const fcfaPerUnit = selectedRate;
   const thresholdLocal = fcfaPerUnit === 1 ? BONUS_THRESHOLD : Math.ceil(BONUS_THRESHOLD / fcfaPerUnit);
 
   // 2% processing fee — added ON TOP of the amount the user wants credited
-  const feeAmount = finalAmount > 0 ? Math.ceil(finalAmount * PROCESSING_FEE_RATE) : 0;
+  const feeAmount = finalAmount > 0 ? (isUsdPayment ? Math.ceil(finalAmount * 2) / 100 : Math.ceil(finalAmount * PROCESSING_FEE_RATE)) : 0;
   const chargeAmount = finalAmount + feeAmount;
+  const formatPaymentAmount = (value: number) => value.toLocaleString("fr-FR", { minimumFractionDigits: isUsdPayment ? 2 : 0, maximumFractionDigits: 2 });
+  const checkoutRequestId = useRef(crypto.randomUUID());
+  useEffect(() => { setOtp(""); setOtpRequested(false); checkoutRequestId.current = crypto.randomUUID(); }, [country?.code, operator?.code, phone, finalAmount]);
 
   const [submitting, setSubmitting] = useState(false);
   const [orderId, setOrderId] = useState<string | null>(null);
@@ -296,6 +308,7 @@ export default function Deposit() {
       } else {
         if (!Array.isArray(data.countries)) throw new Error("Réponse des pays invalide");
         setCountries(data.countries as Country[]);
+        setGateway(data.gateway === "bizconnectpay" ? "bizconnectpay" : "afribapay");
         setCountriesError(null);
       }
     } catch (e: any) {
@@ -443,7 +456,7 @@ export default function Deposit() {
 
   const initiate = async () => {
     if (!user || !country || !operator) return;
-    if (finalAmount < 500) { toast.error("Montant minimum : 500 FCFA"); return; }
+    if (finalAmount < minimumAmount) { toast.error(`Montant minimum : ${minimumAmount} ${currSymbol}`); return; }
     setSubmitting(true);
     try {
       const headers = { "Content-Type": "application/json", ...(await authHeaders()) };
@@ -451,6 +464,8 @@ export default function Deposit() {
         method: "POST",
         headers,
         body: JSON.stringify({
+          gateway,
+          checkout_request_id: checkoutRequestId.current,
           amount: finalAmount,
           country: country.code,
           operator: operator.code,
@@ -461,13 +476,14 @@ export default function Deposit() {
       const data = await r.json();
       if (!r.ok) {
         toast.error(data?.error || "Erreur lors du paiement");
+        if (r.status === 409) { setStep("country"); setCountry(null); setOperator(null); void loadCountries(true); }
         return;
       }
       setOrderId(data.order_id);
       setTransactionId(data.transaction_id || null);
       setWaitMessage(data.message || "Confirmez la transaction sur votre téléphone.");
       if (data.status === "FAILED") {
-        setFailedReason(data.message || "Paiement refusé par AfribaPAY.");
+        setFailedReason(data.message || "Paiement refusé par le prestataire.");
         setStep("failed");
         return;
       }
@@ -489,7 +505,7 @@ export default function Deposit() {
       if (redirectUrl && !["FAILED", "ERROR"].includes(String(data.status).toUpperCase())) {
         // Same-tab navigation works on mobile and is not blocked as an async popup.
         if (saved) window.location.assign(redirectUrl);
-      } else if (isWaveOperator(operator.code) && !redirectUrl && data.status !== "UNKNOWN") {
+      } else if (gateway === "afribapay" && isWaveOperator(operator.code) && !redirectUrl && data.status !== "UNKNOWN") {
         setWaitMessage("Dépôt enregistré, mais AfribaPAY n’a pas fourni le lien Wave. Ne créez pas un second dépôt : vérifiez le statut ou contactez le support.");
       }
     } catch (e: any) {
@@ -534,6 +550,7 @@ export default function Deposit() {
   // ---------------------------------------------------------------------------
   if (method === null) return (
     <DepositMethodPicker
+      includeCard={gateway === "bizconnectpay"}
       onBack={() => navigate("/dashboard")}
       onContinue={(selected) => setMethod(selected)}
     />
@@ -552,7 +569,7 @@ export default function Deposit() {
       <div className="flex items-center justify-between">
         <div>
           <h2 className="text-xl font-bold font-heading">Recharger mon solde</h2>
-          <p className="text-sm text-muted-foreground">Paiement Mobile Money sécurisé</p>
+          <p className="text-sm text-muted-foreground">Paiement Mobile Money ou carte selon les moyens disponibles</p>
         </div>
         {canBack ? (
           <Button variant="ghost" size="sm" onClick={goBack}>
@@ -586,7 +603,7 @@ export default function Deposit() {
         </div>
         <div className="text-sm">
           <p className="font-bold text-amber-900 dark:text-amber-100">
-            Bonus : +{BONUS_AMOUNT.toLocaleString()} {currSymbol} offerts dès {thresholdLocal.toLocaleString()} {currSymbol} déposés !
+            Bonus : +{BONUS_AMOUNT.toLocaleString()} FCFA offerts dès {thresholdLocal.toLocaleString()} {currSymbol} déposés !
           </p>
           <p className="text-amber-800 dark:text-amber-200/90 mt-0.5">
             Crédité automatiquement avec votre dépôt confirmé.
@@ -694,7 +711,8 @@ export default function Deposit() {
               onChange={(e) => setPhone(e.target.value)}
             />
             <p className="text-xs text-muted-foreground">
-              Le numéro associé à votre compte Mobile Money chez {operator.name}.
+              {isCard ? "Votre numéro au format international (ex. +237…), requis pour le paiement. Les données de carte seront saisies uniquement sur la page sécurisée du prestataire."
+                : `Le numéro associé à votre compte Mobile Money chez ${operator.name}.`}
             </p>
             {isWaveOperator(operator.code) && (
               <div className="rounded-lg bg-cyan-50 dark:bg-cyan-900/20 border border-cyan-200 p-3 flex items-start gap-2 text-sm">
@@ -706,7 +724,7 @@ export default function Deposit() {
             )}
             <Button
               className="w-full"
-              disabled={phone.replace(/\D/g, "").length < 6}
+              disabled={isCard ? !/^\+[1-9]\d{6,14}$/.test(phone.replace(/\s/g, "")) : phone.replace(/\D/g, "").length < 6}
               onClick={() => setStep("amount")}
             >
               Continuer
@@ -731,7 +749,7 @@ export default function Deposit() {
 
             {/* USSD instruction block — shown before requesting OTP */}
             {(() => {
-              const ussd = /ligdicash/i.test(operator.code) ? null
+              const ussd = gateway === "bizconnectpay" || /ligdicash/i.test(operator.code) ? null
                 : (operator.ussd_code || getUssdCode(country.code, operator.code, chargeAmount || 0))
                   ?.replace(/montant/gi, String(chargeAmount || 0));
               return ussd ? (
@@ -756,33 +774,36 @@ export default function Deposit() {
                 <div className="rounded-xl border border-muted bg-muted/40 p-4 flex items-start gap-2 text-sm text-muted-foreground">
                   <Info size={15} className="mt-0.5 shrink-0" />
                   <p>
-                    Cliquez sur « Recevoir le code » ci-dessous — un SMS avec votre code OTP
-                    vous sera envoyé par {operator.name}.
+                    {gateway === "bizconnectpay"
+                      ? "Obtenez un code de paiement à usage unique auprès de votre opérateur, selon ses instructions officielles. Saisissez-le ci-dessous pour ce numéro et ce montant, frais compris. Le code PIN secret de votre compte n’est jamais demandé sur ce site."
+                      : `Cliquez sur « Recevoir le code » ci-dessous — un SMS avec votre code OTP vous sera envoyé par ${operator.name}.`}
                   </p>
                 </div>
               );
             })()}
 
-            <Button variant="outline" onClick={requestOtp} disabled={otpLoading} className="w-full">
+            <p className="text-sm">Montant à autoriser : <strong>{chargeAmount.toLocaleString()} {currSymbol}</strong>.
+              Si vous changez le numéro, l’opérateur ou le montant, obtenez un nouveau code. Ne partagez pas ce code dans le chat.</p>
+            {gateway === "afribapay" && <Button variant="outline" onClick={requestOtp} disabled={otpLoading} className="w-full">
               {otpLoading ? <Loader2 size={14} className="mr-2 animate-spin" /> : null}
               {otpRequested ? "Renvoyer le code OTP" : "Recevoir le code OTP"}
-            </Button>
+            </Button>}
 
             <div className="space-y-1.5">
-              <Label htmlFor="otp">Code OTP reçu par SMS</Label>
+              <Label htmlFor="otp">Code de paiement OTP</Label>
               <Input
                 id="otp"
                 inputMode="numeric"
-                placeholder="Ex : 123456"
+                placeholder="Code fourni par votre opérateur"
                 value={otp}
-                maxLength={6}
-                onChange={(e) => setOtp(e.target.value.replace(/\D/g, ""))}
+                maxLength={gateway === "bizconnectpay" ? 32 : 6}
+                onChange={(e) => setOtp(gateway === "bizconnectpay" ? e.target.value : e.target.value.replace(/\D/g, ""))}
               />
             </div>
 
             <Button
               className="w-full"
-              disabled={otp.length < 4}
+              disabled={gateway === "bizconnectpay" ? !otp.trim() : otp.length < 4}
               onClick={() => setStep("confirm")}
             >
               Continuer
@@ -802,7 +823,7 @@ export default function Deposit() {
           </CardHeader>
           <CardContent className="space-y-4">
             <div className="grid grid-cols-3 gap-3">
-              {AMOUNTS.map(a => (
+              {(isUsdPayment ? [5, 10, 20, 50, 100, 200] : AMOUNTS).map(a => (
                 <button
                   key={a}
                   onClick={() => { setAmount(a); setCustom(""); }}
@@ -812,7 +833,7 @@ export default function Deposit() {
                       : "border-border hover:border-primary hover:bg-primary/5"
                   }`}
                 >
-                  {a.toLocaleString()} F
+                  {a.toLocaleString()} {currSymbol}
                 </button>
               ))}
             </div>
@@ -821,6 +842,8 @@ export default function Deposit() {
               <Input
                 id="custom"
                 type="number"
+                min={minimumAmount}
+                step={isUsdPayment ? "0.01" : "1"}
                 placeholder="Ex : 15 000"
                 value={custom}
                 onChange={e => { setCustom(e.target.value); setAmount(0); }}
@@ -833,14 +856,14 @@ export default function Deposit() {
                 Bonus dépôt
               </span>
               {isEligible ? (
-                <span className="font-bold text-amber-600">+{bonus.toLocaleString()} {currSymbol}</span>
+                <span className="font-bold text-amber-600">+{bonus.toLocaleString()} FCFA</span>
               ) : (
                 <span className="text-xs text-muted-foreground">
                   dès {thresholdLocal.toLocaleString()} {currSymbol}
                 </span>
               )}
             </div>
-            <Button className="w-full" disabled={finalAmount < 500} onClick={() => {
+            <Button className="w-full" disabled={!Number.isFinite(finalAmount) || finalAmount < minimumAmount} onClick={() => {
               setOtp(""); setOtpRequested(false);
               setStep(operator?.otp_required ? "otp" : "confirm");
             }}>
@@ -868,14 +891,27 @@ export default function Deposit() {
             </div>
 
             <div className="space-y-2 divide-y">
+              {gateway === "bizconnectpay" && <p className="text-xs text-muted-foreground py-2">
+                Le dépôt alimente votre solde local. Équivalent indicatif : {finalAmountFcfa.toLocaleString()} FCFA hors bonus.
+                La conversion applique le taux du site à la confirmation ; les frais de traitement ne sont pas crédités.
+                {isCard && " Vous saisirez votre numéro de carte et son CVV uniquement sur la page sécurisée du prestataire."}
+              </p>}
               <div className="flex justify-between py-1.5">
-                <span className="text-muted-foreground">Montant</span>
-                <span className="font-bold">{chargeAmount.toLocaleString()} {currSymbol}</span>
+                <span className="text-muted-foreground">Montant du dépôt hors frais</span>
+                <span className="font-bold">{formatPaymentAmount(finalAmount)} {currSymbol}</span>
+              </div>
+              <div className="flex justify-between py-1.5">
+                <span className="text-muted-foreground">Frais de traitement (2 %)</span>
+                <span>{formatPaymentAmount(feeAmount)} {currSymbol}</span>
+              </div>
+              <div className="flex justify-between py-1.5">
+                <span className="text-muted-foreground">Total à payer</span>
+                <span className="font-bold">{formatPaymentAmount(chargeAmount)} {currSymbol}</span>
               </div>
               <div className="flex justify-between py-1.5">
                 <span className="text-muted-foreground">Bonus crédité</span>
                 <span className={isEligible ? "font-bold text-amber-600" : "text-xs text-muted-foreground"}>
-                  {isEligible ? `+${bonus.toLocaleString()} ${currSymbol}` : `dès ${thresholdLocal.toLocaleString()} ${currSymbol}`}
+                  {isEligible ? `+${bonus.toLocaleString()} FCFA` : `dès ${thresholdLocal.toLocaleString()} ${currSymbol}`}
                 </span>
               </div>
             </div>
@@ -916,7 +952,7 @@ export default function Deposit() {
                 </p>
               )}
               <p className="text-xs text-muted-foreground break-all">Référence Buzz Booster (order_id) : {orderId}</p>
-              {transactionId && <p className="text-xs text-muted-foreground break-all">Transaction AfribaPAY : {transactionId}</p>}
+              {transactionId && <p className="text-xs text-muted-foreground break-all">Transaction prestataire : {transactionId}</p>}
             </div>
 
             {/* Wave redirect button */}
@@ -939,14 +975,14 @@ export default function Deposit() {
                   </Button>
                 </div>
                 <p className="text-xs text-muted-foreground">
-                  Le dépôt sera crédité uniquement après confirmation du paiement par AfribaPAY.
+                  Le dépôt sera crédité uniquement après confirmation serveur du paiement par le prestataire.
                 </p>
               </div>
             )}
 
             {/* USSD reminder for OTP operators */}
             {!waveRedirectUrl && operator && country && (() => {
-              const ussd = getUssdCode(country.code, operator.code, finalAmount);
+              const ussd = gateway === "bizconnectpay" || operator.otp_required ? null : getUssdCode(country.code, operator.code, finalAmount);
               return ussd ? (
                 <div className="w-full max-w-xs rounded-xl border border-amber-300 bg-amber-50 dark:bg-amber-900/20 p-4 space-y-2 text-sm">
                   <p className="font-semibold text-amber-800 dark:text-amber-100 flex items-center gap-1.5">
@@ -963,7 +999,8 @@ export default function Deposit() {
                 </div>
               ) : (
                 <p className="text-sm text-muted-foreground">
-                  Validez la notification mobile money sur votre téléphone.
+                  {operator.otp_required ? "Le code a été transmis pour ce paiement. Attendez la confirmation ; ne relancez pas un second dépôt."
+                    : "Suivez les instructions de votre opérateur ou de la page de paiement."}
                 </p>
               );
             })()}

@@ -7,6 +7,7 @@ import { maybeAwardReferralBonus } from "./referrals";
 import { createDepositInvoiceAttachment } from "./deposit-invoice";
 import { enqueueUserNotification, notificationsEnabled } from "./notification-outbox";
 import { extractAfribapayProviderFees } from "./afribapay-fees";
+import { usdToFcfaRate } from "./smm-pricing";
 
 export const BONUS_THRESHOLD_FCFA = 5000;
 export const BONUS_AMOUNT_FCFA = 200;
@@ -15,13 +16,15 @@ const fcfa = (minor: number) => Number(minor) / 100;
 const minor = (amount: number) => Math.round(amount * 100);
 
 export interface PaymentRow {
+  provider?: string | null; charge_amount?: number; phone_number?: string | null;
   id: string; user_id: string; amount: number; status: string; reference: string | null; method: string;
   created_at: string; order_id?: string | null; transaction_id?: string | null; bonus_amount?: number | null;
   bonus_status?: string | null; bonus_credited_at?: string | null; credited_at?: string | null;
   currency?: string | null; country?: string | null; operator?: string | null;
 }
 function mapPayment(r: RowDataPacket): PaymentRow {
-  return { id: String(r.id), user_id: String(r.user_id), amount: fcfa(r.amount_minor), status: String(r.status),
+  return { provider: r.provider ?? null, charge_amount: r.charge_minor == null ? undefined : fcfa(r.charge_minor), phone_number: r.phone_number ?? null,
+    id: String(r.id), user_id: String(r.user_id), amount: fcfa(r.amount_minor), status: String(r.status),
     reference: r.reference ?? null, method: r.method ?? r.provider ?? "afribapay",
     created_at: new Date(r.created_at).toISOString(), order_id: r.order_id ?? null, transaction_id: r.transaction_id ?? null,
     bonus_amount: fcfa(r.bonus_amount_minor ?? 0), bonus_status: r.bonus_status ?? null,
@@ -38,13 +41,15 @@ export async function fetchPaymentByOrderId(orderId: string): Promise<PaymentRow
   const [rows] = await getMysqlPool().execute<RowDataPacket[]>("SELECT * FROM payments WHERE order_id = ? LIMIT 1", [orderId]);
   return rows[0] ? mapPayment(rows[0]) : null;
 }
-export async function createPayment(input: { userId: string; amount: number; orderId: string; country: string; operator: string; phoneNumber: string; currency: string; feeAmount?: number; chargeAmount?: number }): Promise<string> {
+export async function createPayment(input: { userId: string; amount: number; orderId: string; country: string; operator: string; phoneNumber: string; currency: string; feeAmount?: number; chargeAmount?: number; provider?: "afribapay" | "bizconnectpay" }): Promise<string> {
   const id = crypto.randomUUID();
   await getMysqlPool().execute(
     `INSERT INTO payments (id,user_id,amount_minor,fee_minor,charge_minor,currency,status,provider,method,order_id,country,operator,phone_number)
-     VALUES (?,?,?,?,?,?, 'pending','afribapay','afribapay',?,?,?,?)`,
+     VALUES (?,?,?,?,?,?, 'pending',?,?, ?,?,?,?)`,
     [id, input.userId, minor(input.amount), minor(input.feeAmount ?? 0), input.chargeAmount == null ? null : minor(input.chargeAmount),
-      input.currency, input.orderId, input.country, input.operator, input.phoneNumber],
+      input.currency, input.provider ?? "afribapay",
+      input.provider === "bizconnectpay" ? (input.operator === "card" ? "card" : "mobile_money") : "afribapay",
+      input.orderId, input.country, input.operator, input.phoneNumber],
   );
   return id;
 }
@@ -80,7 +85,7 @@ export async function ensureRatesLoaded(): Promise<void> {
 }
 export type CreditOutcome = { ok: true; alreadyCredited: boolean; amountCredited: number; bonusCredited: number; newBalance: number | null; payment: PaymentRow } | { ok: false; error: string; status?: number };
 
-export async function creditDeposit(paymentId: string, opts?: { userToken?: string; forceBonusCredit?: boolean }): Promise<CreditOutcome> {
+export async function creditDeposit(paymentId: string, opts?: { userToken?: string; forceBonusCredit?: boolean; verifiedBizPayment?: boolean }): Promise<CreditOutcome> {
   await ensureRatesLoaded();
   const db = getMysqlPool(); const conn = await db.getConnection();
   let outcome: CreditOutcome;
@@ -89,12 +94,19 @@ export async function creditDeposit(paymentId: string, opts?: { userToken?: stri
     const [payments] = await conn.execute<RowDataPacket[]>("SELECT * FROM payments WHERE id = ? FOR UPDATE", [paymentId]);
     if (!payments[0]) { await conn.rollback(); return { ok: false, error: "Paiement introuvable", status: 404 }; }
     const row = payments[0]; const payment = mapPayment(row);
+    if (row.provider === "bizconnectpay" && !opts?.verifiedBizPayment) {
+      await conn.rollback();
+      return { ok: false, error: "Vérifiez le paiement BizConnectPay avant tout crédit", status: 409 };
+    }
     if (row.provider === "izipay") {
       await conn.rollback();
       return { ok: false, error: "Le dépôt crypto doit être confirmé par le service de paiement avant crédit", status: 409 };
     }
     const localAmount = fcfa(row.amount_minor);
-    let amount = payment.currency ? toFcfaByCurrency(localAmount, payment.currency) : toFcfa(localAmount, payment.country ?? null);
+    let amount = row.provider === "bizconnectpay" && payment.currency === "USD"
+      ? localAmount * usdToFcfaRate()
+      : payment.currency ? toFcfaByCurrency(localAmount, payment.currency) : toFcfa(localAmount, payment.country ?? null);
+    if (!Number.isFinite(amount) || amount <= 0) throw new Error("Taux ou montant de dépôt invalide");
     amount = Math.round(amount);
     const eligible = isEligibleForBonus(amount); const bonus = eligible ? BONUS_AMOUNT_FCFA : 0;
     const onlyBonus = Boolean(opts?.forceBonusCredit && row.credited_at && eligible && row.bonus_status !== "credited");
@@ -107,7 +119,7 @@ export async function creditDeposit(paymentId: string, opts?: { userToken?: stri
     const [insert] = await conn.execute(
       `INSERT IGNORE INTO wallet_transactions (id,user_id,amount_minor,balance_after_minor,currency,type,reference_type,reference_id)
        VALUES (?,?,?,?,? ,?,'payment',?)`,
-      [crypto.randomUUID(), row.user_id, totalMinor, after, row.currency, type, paymentId],
+      [crypto.randomUUID(), row.user_id, totalMinor, after, row.provider === "bizconnectpay" ? "XAF" : row.currency, type, paymentId],
     );
     if ((insert as any).affectedRows === 0) { await conn.commit(); return { ok: true, alreadyCredited: true, amountCredited: 0, bonusCredited: 0, newBalance: null, payment }; }
     await conn.execute("UPDATE profiles SET balance_minor = ? WHERE user_id = ?", [after, row.user_id]);

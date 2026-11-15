@@ -19,6 +19,7 @@ import "./DepositMethodPicker.css";
 type DepositMethod = "mobile" | "crypto";
 
 type DepositMethodPickerProps = {
+  includeCard?: boolean;
   onContinue: (method: DepositMethod) => void;
   onBack: () => void;
 };
@@ -27,6 +28,7 @@ type DepositMethodPickerProps = {
 export default function DepositMethodPicker({
   onContinue,
   onBack,
+  includeCard = false,
 }: DepositMethodPickerProps) {
   const [method, setMethod] = useState<DepositMethod>("mobile");
   const groupName = useId();
@@ -109,8 +111,8 @@ export default function DepositMethodPicker({
                   <Smartphone size={32} strokeWidth={1.8} />
                 </span>
                 <div className="bb-deposit__method-copy">
-                  <h3>Mobile Money</h3>
-                  <p>MTN&nbsp; · &nbsp;Orange&nbsp; · &nbsp;Airtel</p>
+                  <h3>{includeCard ? "Mobile Money / Carte" : "Mobile Money"}</h3>
+                  <p>{includeCard ? "Mobile Money · Visa · Mastercard" : <>MTN&nbsp; · &nbsp;Orange&nbsp; · &nbsp;Airtel</>}</p>
                   <span className="bb-deposit__brands" aria-hidden="true">
                     <span className="bb-deposit__brand bb-deposit__brand--mtn">MTN</span>
                     <span className="bb-deposit__brand bb-deposit__brand--orange">orange</span>

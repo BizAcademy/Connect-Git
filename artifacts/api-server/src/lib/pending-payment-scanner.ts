@@ -68,7 +68,7 @@ async function fetchPendingPayments(): Promise<PendingPayment[]> {
     const [rows] = await getMysqlPool().execute<RowDataPacket[]>(
       `SELECT id,user_id,order_id,created_at,amount_minor FROM payments
        WHERE status='pending' AND credited_at IS NULL AND order_id IS NOT NULL
-       AND (provider IS NULL OR provider <> 'izipay')
+       AND (provider IS NULL OR provider = 'afribapay')
        AND created_at < DATE_SUB(NOW(), INTERVAL 2 MINUTE)${after}
        ORDER BY created_at ASC, id ASC LIMIT ?`, params,
     );
@@ -130,6 +130,8 @@ async function reconcileOne(p: PendingPayment): Promise<"credited" | "failed" | 
 }
 
 async function scanOnce(): Promise<void> {
+  const { scanBizDeposits } = await import("./bizconnectpay-deposits");
+  await scanBizDeposits();
   if (!isAfribapayConfigured()) return;
   const pending = await fetchPendingPayments();
   if (pending.length > 0) {
