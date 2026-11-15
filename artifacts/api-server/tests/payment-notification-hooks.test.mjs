@@ -36,7 +36,7 @@ await build({
     },
   }],
 });
-const { creditDeposit, recordAfribapayProviderFees } = await import(pathToFileURL(`${outdir}/deposits.mjs`).href);
+const { creditDeposit, createPayment, recordAfribapayProviderFees } = await import(pathToFileURL(`${outdir}/deposits.mjs`).href);
 const { reconcileCryptoPayment } = await import(pathToFileURL(`${outdir}/izipay.mjs`).href);
 
 function fixture(payment, { duplicate = false } = {}) {
@@ -155,6 +155,42 @@ test("fiat already credited, only-bonus, and duplicate wallet transaction do not
     if (row.provider === "izipay") assert.equal(result.ok, false);
     else assert.equal(result.alreadyCredited, Boolean(row.credited_at && !opts) || Boolean(dbOpts.duplicate));
   }
+});
+
+test("BizConnectPay cannot bypass provider verification through the generic credit function", async () => {
+  const { events, notifications } = fixture(fiat({ provider: "bizconnectpay", method: "bizconnectpay" }));
+  const result = await creditDeposit("fiat-1");
+  assert.equal(result.ok, false);
+  assert.equal(result.status, 409);
+  assert.equal(notifications.length, 0);
+  assert.equal(events.some(sql => sql.includes("INSERT IGNORE INTO wallet_transactions")), false);
+});
+
+test("new card and mobile deposits retain BizConnectPay as provider and the correct user-facing method", async () => {
+  for (const [operator, method] of [["card", "card"], ["orange", "mobile_money"]]) {
+    let statement;
+    globalThis.__paymentDb = { execute: async (sql, args) => { statement = { sql, args }; return [{}]; } };
+    await createPayment({ provider: "bizconnectpay", userId: "user-1", amount: 10, currency: "USD",
+      country: "XI:USD", operator, phoneNumber: "+237690000000", orderId: `order-${operator}` });
+    assert.equal((statement.sql.match(/\?/g) || []).length, statement.args.length);
+    assert.equal(statement.args[6], "bizconnectpay");
+    assert.equal(statement.args[7], method);
+  }
+});
+
+test("verified card deposits convert USD to the local wallet and retain atomic duplicate protection", async () => {
+  const row = fiat({ provider: "bizconnectpay", method: "bizconnectpay", currency: "USD", country: "XI:USD", amount_minor: 1000 });
+  let context = fixture(row);
+  let result = await creditDeposit("fiat-1", { verifiedBizPayment: true });
+  assert.equal(result.ok, true);
+  assert.equal(result.amountCredited, 8000);
+  assert.equal(result.bonusCredited, 200);
+  assert.ok(context.events.indexOf("commit") > context.events.findIndex(sql => sql.includes("INSERT IGNORE INTO wallet_transactions")));
+  context = fixture(row, { duplicate: true });
+  result = await creditDeposit("fiat-1", { verifiedBizPayment: true });
+  assert.equal(result.ok, true);
+  assert.equal(result.alreadyCredited, true);
+  assert.equal(context.notifications.length, 0);
 });
 
 test("crypto completed exact payment queues once in its transaction before commit", async () => {

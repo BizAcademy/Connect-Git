@@ -23,7 +23,7 @@ export function restoreCheckout(value: string | null): PendingCheckout | null {
   try {
     const data = JSON.parse(value || "null");
     if (!data || typeof data.orderId !== "string" || !data.orderId || data.orderId.length > 200
-      || !Number.isFinite(data.amount) || data.amount < 500
+      || !Number.isFinite(data.amount) || data.amount < (data.country?.currency === "USD" ? 1 : 500)
       || typeof data.country?.code !== "string" || typeof data.country?.name !== "string"
       || typeof data.operator?.code !== "string" || typeof data.operator?.name !== "string") return null;
     return { ...data, redirectUrl: checkoutUrl(data.redirectUrl) };

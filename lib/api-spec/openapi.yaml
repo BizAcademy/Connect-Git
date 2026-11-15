@@ -13,6 +13,60 @@ tags:
   - name: admin
     description: Administrator operations
 paths:
+  /admin/deposit-gateway:
+    get:
+      operationId: getDepositGateway
+      tags: [admin]
+      summary: Read the persisted gateway for new non-crypto deposits
+      responses:
+        "200":
+          description: Administrator-only configuration and readiness, never credentials
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DepositGatewayConfig"
+        "403":
+          description: Administrator role required
+    put:
+      operationId: updateDepositGateway
+      tags: [admin]
+      summary: Change the gateway for future deposits only
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/DepositGatewaySelection"
+      responses:
+        "200":
+          description: Saved selection
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DepositGatewaySelection"
+        "409":
+          description: Missing server credentials, webhook secret or available services
+        "403":
+          description: Administrator role required
+  /payments/bizconnectpay/webhook:
+    post:
+      operationId: receiveBizconnectpayWebhook
+      summary: Process a signed BizConnectPay deposit result
+      description: |
+        Public server-to-server callback. Requires HMAC-SHA256 over timestamp.rawBody,
+        matching event headers and a timestamp within five minutes. Reads the payment
+        intent from BizConnectPay and verifies its stored owner-independent references,
+        currency, amount, country, method and environment before idempotent credit.
+        Browser returns are never proof of payment.
+      responses:
+        "200":
+          description: Event processed or duplicate already processed
+        "401":
+          description: Missing, expired or invalid signature
+        "409":
+          description: Event does not match a known BizConnectPay deposit
+        "503":
+          description: Verification or credit temporarily unavailable; retry required
   /admin/sabito/diagnostics:
     post:
       operationId: runAdminSabitoDiagnostics
@@ -28,8 +82,7 @@ paths:
         content:
           application/json:
             schema:
-              type: object
-              additionalProperties: false
+              $ref: "#/components/schemas/SabitoEmptyInput"
       responses:
         "200":
           description: Safe diagnostic report; ok=false is a completed failed check
@@ -119,12 +172,7 @@ paths:
         content:
           application/json:
             schema:
-              type: object
-              additionalProperties: false
-              required: [enabled]
-              properties:
-                enabled:
-                  type: boolean
+              $ref: "#/components/schemas/SabitoVisibilityInput"
       responses:
         "200":
           description: Persisted visibility flag
@@ -157,8 +205,7 @@ paths:
         content:
           application/json:
             schema:
-              type: object
-              additionalProperties: false
+              $ref: "#/components/schemas/SabitoEmptyInput"
               maxProperties: 0
       responses:
         "200":
@@ -362,6 +409,35 @@ paths:
           description: AfribaPAY is not configured
 components:
   schemas:
+    SabitoEmptyInput:
+      type: object
+      additionalProperties: false
+    SabitoVisibilityInput:
+      type: object
+      additionalProperties: false
+      required: [enabled]
+      properties:
+        enabled:
+          type: boolean
+    DepositGatewaySelection:
+      type: object
+      additionalProperties: false
+      required: [gateway]
+      properties:
+        gateway:
+          type: string
+          enum: [afribapay, bizconnectpay]
+    DepositGatewayConfig:
+      type: object
+      required: [gateway, bizconnectpay_configured, webhook_path]
+      properties:
+        gateway:
+          type: string
+          enum: [afribapay, bizconnectpay]
+        bizconnectpay_configured:
+          type: boolean
+        webhook_path:
+          type: string
     HealthStatus:
       type: object
       properties:

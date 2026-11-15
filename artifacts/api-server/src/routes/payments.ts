@@ -12,6 +12,7 @@ import {
   BONUS_THRESHOLD_FCFA,
   BONUS_AMOUNT_FCFA,
   isEligibleForBonus,
+  ensureRatesLoaded,
 } from "../lib/deposits";
 import {
   isAfribapayConfigured,
@@ -29,6 +30,12 @@ import {
   getTokenDiagnostics,
 } from "../lib/afribapay";
 import { fetchOperatorLogos, operatorLogoPath } from "../lib/operator-logos";
+import { depositGateway } from "../lib/deposit-gateway";
+import { bizCountries } from "../lib/bizconnectpay";
+import { initiateBiz, bizError } from "./bizconnectpay";
+import { reconcileBizPayment } from "../lib/bizconnectpay-deposits";
+import { getEffectiveRateByCurrency } from "../lib/currency";
+import { usdToFcfaRate } from "../lib/smm-pricing";
 
 const router: IRouter = Router();
 
@@ -143,6 +150,15 @@ router.get("/payments/bonus-info", (_req, res) => {
 // GET /api/payments/countries — list of supported countries (GN+CD removed)
 // ---------------------------------------------------------------------------
 router.get("/payments/countries", async (req, res) => {
+  if (await depositGateway() === "bizconnectpay") {
+    try {
+      res.set("Cache-Control", "no-store");
+      await ensureRatesLoaded();
+      return res.json({ gateway: "bizconnectpay", countries: (await bizCountries()).map(country => ({
+        ...country, fcfa_per_unit: country.currency === "USD" ? usdToFcfaRate() : getEffectiveRateByCurrency(country.currency),
+      })) });
+    } catch (err) { return bizError(err, res); }
+  }
   try {
     // ?refresh=1 forces a fresh call to AfribaPay (bypasses the 60 s cache).
     const force = String(req.query?.["refresh"] ?? "") === "1";
@@ -151,7 +167,7 @@ router.get("/payments/countries", async (req, res) => {
     const safe = all.filter((c) => !isCountryExcluded(c.code));
     // Avoid stale CDN/proxy caches for this dynamic resource.
     res.set("Cache-Control", "no-store");
-    return res.json({ countries: safe });
+    return res.json({ gateway: "afribapay", countries: safe });
   } catch (err) {
     return handleAfribapayError(err, res);
   }
@@ -161,6 +177,7 @@ router.get("/payments/countries", async (req, res) => {
 // POST /api/payments/otp — request an OTP for an operator that requires it
 // ---------------------------------------------------------------------------
 router.post("/payments/otp", requireUser, async (req: AuthedRequest, res) => {
+  if (await depositGateway() !== "afribapay") return res.status(409).json({ error: "Obtenez le code auprès de votre opérateur puis saisissez-le sur cette page. Ne partagez jamais votre code PIN." });
   const country = String(req.body?.country || "").toUpperCase();
   const operator = String(req.body?.operator || "");
   const phone = String(req.body?.phone_number || "");
@@ -193,6 +210,9 @@ router.post("/payments/otp", requireUser, async (req: AuthedRequest, res) => {
 // POST /api/payments/initiate — create a PAYIN
 // ---------------------------------------------------------------------------
 router.post("/payments/initiate", requireUser, async (req: AuthedRequest, res) => {
+  const gateway = await depositGateway();
+  if (req.body?.gateway && req.body.gateway !== gateway) return res.status(409).json({ error: "L’agrégateur a changé. Rechargez les moyens de paiement avant de continuer." });
+  if (gateway === "bizconnectpay") return initiateBiz(req, res);
   const amount = Number(req.body?.amount);
   const country = String(req.body?.country || "").toUpperCase();
   const operator = String(req.body?.operator || "");
@@ -337,6 +357,11 @@ router.get("/payments/status/:orderId", requireUser, async (req: AuthedRequest, 
   if (local.user_id !== req.userId) {
     return res.status(403).json({ error: "Accès refusé" });
   }
+  if (local.provider === "bizconnectpay") {
+    try { return res.json(await reconcileBizPayment(local)); }
+    catch (err) { return bizError(err, res); }
+  }
+  if (local.provider === "izipay") return res.status(409).json({ error: "Utilisez le suivi du dépôt crypto" });
 
   // Already terminal → just return
   if (local.status === "completed") {
@@ -414,6 +439,7 @@ router.post("/payments/webhook", async (req: Request & { rawBody?: string }, res
     logger.warn({ orderId }, "AfribaPay webhook: payment not found");
     return res.status(200).json({ ok: false, error: "Paiement introuvable" });
   }
+  if (local.provider && local.provider !== "afribapay") return res.status(409).json({ error: "Agrégateur incorrect" });
 
   await persistAfribapayProviderFees(local.id, body, "webhook");
 

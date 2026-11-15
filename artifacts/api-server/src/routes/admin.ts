@@ -13,7 +13,8 @@ import { loadPricing, setEntry, deleteEntry, enrichServices, usdToFcfaRate, getU
 import { invalidateServicesCache } from "./smm";
 import { callProvider, parseProviderId, getProvider, loadProviderConfig, updateProviderConfig, type ProviderId } from "../lib/smm-providers";
 import { NON_CFA_COUNTRIES_INFO, setRateOverrides } from "../lib/currency";
-import { BONUS_AMOUNT_FCFA, BONUS_THRESHOLD_FCFA, creditDeposit, markPaymentStatus } from "../lib/deposits";
+import { BONUS_AMOUNT_FCFA, BONUS_THRESHOLD_FCFA, creditDeposit, markPaymentStatus, fetchPayment } from "../lib/deposits";
+import { reconcileBizPayment } from "../lib/bizconnectpay-deposits";
 import { deleteOperatorLogo, fetchOperatorLogos, uploadOperatorLogoFile } from "../lib/operator-logos";
 import { listCountries } from "../lib/afribapay";
 import multer from "multer";
@@ -372,6 +373,13 @@ router.post("/admin/deposits/:id/status", requireUser, requireAdmin, async (req,
   if (status !== "completed") {
     const result = await markPaymentStatus(String(req.params.id), status as "failed" | "rejected" | "pending");
     return result.ok ? res.json({ ok: true }) : res.status(result.status ?? 500).json({ error: result.error });
+  }
+  const payment = await fetchPayment(String(req.params.id));
+  if (payment?.provider === "bizconnectpay") {
+    try {
+      const result = await reconcileBizPayment(payment);
+      return result.credited ? res.json({ ok: true, ...result }) : res.status(409).json({ error: "BizConnectPay n’a pas confirmé ce dépôt." });
+    } catch { return res.status(502).json({ error: "Vérification BizConnectPay indisponible ; aucun crédit manuel effectué." }); }
   }
   const result = await creditDeposit(String(req.params.id));
   return result.ok

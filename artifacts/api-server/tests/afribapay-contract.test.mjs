@@ -189,6 +189,7 @@ const mocks = {
     export const fetchPayment=async()=>null, fetchPaymentByOrderId=async()=>null;
     export const createPayment=async()=> 'fixture-payment';
     export const BONUS_THRESHOLD_FCFA=5000, BONUS_AMOUNT_FCFA=200;
+    export const ensureRatesLoaded=async()=>{};
     export const isEligibleForBonus=()=>false;`,
   "../lib/afribapay": `
     export class AfribapayApiError extends Error {
@@ -207,6 +208,12 @@ const mocks = {
     export const verifyWebhookSignature=()=>false;
     export const isSuccessStatus=s=>s==='SUCCESS', isFailureStatus=s=>s==='FAILED';
     export const resetTokenState=()=>{}, getTokenDiagnostics=()=>({});`,
+  "../lib/deposit-gateway": "export const depositGateway=async()=> 'afribapay';",
+  "../lib/bizconnectpay": "export const bizCountries=async()=>[];",
+  "../lib/bizconnectpay-deposits": "export const reconcileBizPayment=async()=>{throw Error('Wrong gateway');};",
+  "./bizconnectpay": "export const initiateBiz=async()=>{throw Error('Wrong gateway');};export const bizError=()=>{};",
+  "../lib/currency": "export const getEffectiveRateByCurrency=()=>1;",
+  "../lib/smm-pricing": "export const usdToFcfaRate=()=>600;",
 };
 await build({
   entryPoints: [path.join(root, "src/routes/payments.ts")],
@@ -215,7 +222,7 @@ await build({
   plugins: [{
     name: "isolated-route",
     setup(b) {
-      b.onResolve({ filter: /^(express|\.\.\/lib\/(logger|auth|deposits|afribapay|operator-logos))$/ },
+      b.onResolve({ filter: /^(express|\.\/bizconnectpay|\.\.\/lib\/(logger|auth|deposits|afribapay|operator-logos|deposit-gateway|bizconnectpay|bizconnectpay-deposits|currency|smm-pricing))$/ },
         args => ({ path: args.path, namespace: "route-mock" }));
       b.onLoad({ filter: /.*/, namespace: "route-mock" },
         args => ({ contents: mocks[args.path], loader: "js" }));
