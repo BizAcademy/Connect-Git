@@ -76,12 +76,26 @@ SMM_PANEL_4_API_KEY=<clé>
 SMM_PANEL_5_API_URL=<url>
 SMM_PANEL_5_API_KEY=<clé>
 SESSION_SECRET=<secret aléatoire long>
+# Facultatif — double authentification admin (voir plus bas)
+TOTP_ENCRYPTION_KEY=<secret aléatoire long, différent de SESSION_SECRET>
+ADMIN_2FA_REQUIRED=1
 ```
 
 Pour l'inscription avec code, l'application Node.js vérifie précisément `MAILTRAP_API_TOKEN` et `MAILTRAP_FROM_EMAIL`. Les variables `BCA_NOTIFICATION_*` ne les remplacent pas. `BCA_NOTIFICATION_APP_URL` peut remplacer `NOTIFICATION_APP_URL` pour les liens des e-mails de compte.
 
 > **Note** : Les variables `VITE_SUPABASE_URL` et `VITE_SUPABASE_ANON_KEY` sont intégrées
 > dans le build frontend (statique) — elles n'ont PAS besoin d'être dans Plesk.
+
+---
+
+## Double authentification du compte admin
+
+1. Appliquer la migration une fois : Plesk → Node.js → **Run script** → `run migrate:mysql -- --from=017 --to=017`.
+2. Recommandé : ajouter `TOTP_ENCRYPTION_KEY` (sinon `SESSION_SECRET` sert de clé). Ne plus jamais la changer : si elle change, les applications d'authentification déjà liées ne marchent plus et seuls les codes de secours permettent d'entrer.
+3. **Restart**, puis Admin → **Paramètres** → « Activer la double authentification » : scanner le QR code avec Google Authenticator ou Microsoft Authenticator, saisir le code, **noter les 10 codes de secours** hors du téléphone.
+4. Une fois chaque admin équipé, ajouter `ADMIN_2FA_REQUIRED=1` puis **Restart** : un admin sans 2FA ne verra plus que la page d'activation.
+
+Téléphone ET codes de secours perdus : **Run script** → `run admin-2fa-reset -- --email=<email admin>` (simulation), puis la même commande avec `--apply`. La 2FA du compte est retirée et ses sessions fermées ; la réactiver aussitôt.
 
 ---
 

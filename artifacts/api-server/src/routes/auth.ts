@@ -10,6 +10,7 @@ import { notificationsEnabled } from "../lib/notification-outbox";
 import { consumeResetCode, consumeResetToken, queuePasswordReset, reserveResetRequest } from "../lib/password-reset";
 import { ensureSignupVerification, queueSignupVerification, resendSignupVerification, verifySignupEmail } from "../lib/signup-verification";
 import { weakPasswordReason } from "../lib/password-policy";
+import { consumeRecoveryCode, consumeTotpCode, loadTwoFactorState } from "../lib/admin-2fa";
 
 const router = Router();
 const COOKIE = "bb_session";
@@ -317,6 +318,27 @@ router.post("/auth/login", authLimiter, loginAccountLimiter, async (req: AuthedR
     if (!user || !(await bcrypt.compare(password, user.password_hash))) {
       await connection.rollback();
       return invalid();
+    }
+    // Sécurité (audit 2026-12) : un admin qui a activé la double
+    // authentification doit aussi donner le code de son application, ou un
+    // code de secours. Le mot de passe seul ne suffit plus.
+    if (user.is_admin) {
+      const twoFactor = await loadTwoFactorState(connection, String(user.id));
+      if (twoFactor?.enabledAt) {
+        const totpCode = typeof req.body?.totp_code === "string" ? req.body.totp_code.trim().slice(0, 16) : "";
+        const recoveryCode = typeof req.body?.recovery_code === "string" ? req.body.recovery_code.trim().slice(0, 32) : "";
+        if (!totpCode && !recoveryCode) {
+          await connection.rollback();
+          return res.status(401).json({ code: "TOTP_REQUIRED", error: "Entrez le code de votre application d'authentification." });
+        }
+        const accepted = totpCode
+          ? await consumeTotpCode(connection, String(user.id), twoFactor, totpCode)
+          : await consumeRecoveryCode(connection, String(user.id), recoveryCode);
+        if (!accepted) {
+          await connection.rollback();
+          return res.status(401).json({ code: "TOTP_INVALID", error: "Code de double authentification incorrect." });
+        }
+      }
     }
     if (!user.email_verified_at && !user.is_admin) {
       if (!notificationsEnabled()) {

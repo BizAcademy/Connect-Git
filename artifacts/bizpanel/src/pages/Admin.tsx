@@ -20,6 +20,7 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { AdminSabitoSettings } from "@/components/admin/AdminSabitoSettings";
 import { DepositGatewaySettings } from "@/components/admin/DepositGatewaySettings";
+import { AdminTwoFactorSettings } from "@/components/admin/AdminTwoFactorSettings";
 import {
   Users, ShoppingCart, CreditCard, Settings, Layers, Mail,
   FileText, LogOut, Shield, Edit2, Save, X, ToggleLeft, ToggleRight, Megaphone,
@@ -4560,6 +4561,7 @@ const AdminSettings = () => {
 
   return (
     <div className="space-y-4 max-w-xl">
+      <AdminTwoFactorSettings />
       <AdminSabitoSettings />
       {loading ? <LogoLoader /> : (
         <>

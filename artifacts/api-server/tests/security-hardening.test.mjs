@@ -133,3 +133,48 @@ test("le journal admin masque les secrets et raccourcit les gros contenus", () =
   assert.match(details.image, /\[5022 caractères\]$/);
   assert.equal(audit.auditDetails({}), null);
 });
+
+const totp = await load("src/lib/totp.ts", "totp");
+const twoFactor = await load("src/lib/admin-2fa.ts", "admin-2fa");
+
+test("TOTP respecte les vecteurs de test officiels (RFC 6238, SHA-1)", () => {
+  const secret = Buffer.from("12345678901234567890", "ascii");
+  const vectors = [[59, "94287082"], [1111111109, "07081804"], [1111111111, "14050471"], [1234567890, "89005924"], [2000000000, "69279037"], [20000000000, "65353130"]];
+  for (const [seconds, expected] of vectors) assert.equal(totp.hotp(secret, Math.floor(seconds / 30), 8), expected);
+  assert.equal(totp.base32Decode(totp.base32Encode(secret)).toString("ascii"), "12345678901234567890");
+});
+
+test("TOTP accepte le code courant et voisin, refuse les autres", () => {
+  const secretB32 = totp.generateTotpSecret();
+  const now = 1_800_000_000_000;
+  const step = totp.totpStep(now);
+  const secret = totp.base32Decode(secretB32);
+  assert.equal(totp.verifyTotp(secretB32, totp.hotp(secret, step), now), step);
+  assert.equal(totp.verifyTotp(secretB32, totp.hotp(secret, step - 1), now), step - 1);
+  assert.equal(totp.verifyTotp(secretB32, totp.hotp(secret, step - 3), now), null);
+  assert.equal(totp.verifyTotp(secretB32, "12ab56", now), null);
+});
+
+test("le secret admin est chiffré et illisible sans la bonne clé", () => {
+  const before = { TOTP_ENCRYPTION_KEY: process.env.TOTP_ENCRYPTION_KEY, SESSION_SECRET: process.env.SESSION_SECRET };
+  try {
+    delete process.env.TOTP_ENCRYPTION_KEY; delete process.env.SESSION_SECRET;
+    assert.equal(twoFactor.twoFactorKeyConfigured(), false);
+    process.env.TOTP_ENCRYPTION_KEY = "cle-de-test-tres-longue-1234567890";
+    const stored = twoFactor.encryptTotpSecret("JBSWY3DPEHPK3PXP");
+    assert.ok(stored.startsWith("v1:") && !stored.includes("JBSWY3DPEHPK3PXP"));
+    assert.equal(twoFactor.decryptTotpSecret(stored), "JBSWY3DPEHPK3PXP");
+    process.env.TOTP_ENCRYPTION_KEY = "une-autre-cle-tres-longue-0987654321";
+    assert.equal(twoFactor.decryptTotpSecret(stored), null);
+  } finally {
+    for (const [k, v] of Object.entries(before)) { if (v === undefined) delete process.env[k]; else process.env[k] = v; }
+  }
+});
+
+test("les codes de secours sont uniques, lisibles et hachés", () => {
+  const codes = twoFactor.generateRecoveryCodes();
+  assert.equal(new Set(codes).size, 10);
+  for (const code of codes) assert.match(code, /^[A-HJ-NP-Z2-9]{5}-[A-HJ-NP-Z2-9]{5}$/);
+  assert.equal(twoFactor.hashRecoveryCode(codes[0]), twoFactor.hashRecoveryCode(codes[0].toLowerCase().replace("-", " ")));
+  assert.notEqual(twoFactor.hashRecoveryCode(codes[0]), twoFactor.hashRecoveryCode(codes[1]));
+});

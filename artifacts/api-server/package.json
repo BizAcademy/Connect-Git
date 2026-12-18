@@ -14,7 +14,8 @@
     "import:supabase-users": "node ./scripts/import-supabase-users.mjs",
     "import:supabase-history": "node ./scripts/import-supabase-history.mjs",
     "test:integration:money-earnings": "pnpm run build && node ./dist/scripts/integration-money-earnings.mjs",
-    "force-password-reset": "node ./scripts/force-password-reset.mjs"
+    "force-password-reset": "node ./scripts/force-password-reset.mjs",
+    "admin-2fa-reset": "node ./scripts/admin-2fa-reset.mjs"
   },
   "dependencies": {
     "@workspace/api-zod": "workspace:*",
@@ -31,7 +32,8 @@
     "mysql2": "^3.24.3",
     "pdf-lib": "^1.17.1",
     "pino": "^9",
-    "pino-http": "^10"
+    "pino-http": "^10",
+    "qrcode": "^1.5.4"
   },
   "devDependencies": {
     "@types/bcryptjs": "^3.0.0",
@@ -41,6 +43,7 @@
     "@types/express": "^5.0.6",
     "@types/multer": "^2.1.0",
     "@types/node": "catalog:",
+    "@types/qrcode": "^1.5.6",
     "esbuild": "^0.27.3",
     "esbuild-plugin-pino": "^2.3.3",
     "pino-pretty": "^13",

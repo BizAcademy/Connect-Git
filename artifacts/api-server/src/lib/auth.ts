@@ -61,6 +61,25 @@ export async function requireAdmin(req: AuthedRequest, res: Response, next: Next
       "SELECT role FROM user_roles WHERE user_id = ? AND role = 'admin' LIMIT 1", [req.userId],
     );
     if (!rows[0]) { res.status(403).json({ error: "Accès admin requis" }); return; }
+    // Sécurité (audit 2026-12) : avec ADMIN_2FA_REQUIRED=1, un admin sans
+    // double authentification active n'a accès qu'aux routes qui l'activent.
+    if (process.env["ADMIN_2FA_REQUIRED"] === "1" && !req.originalUrl.startsWith("/api/admin/2fa/")) {
+      let factor: (RowDataPacket & { totp_enabled_at: Date | null })[];
+      try {
+        [factor] = await getMysqlPool().execute<(RowDataPacket & { totp_enabled_at: Date | null })[]>(
+          "SELECT totp_enabled_at FROM users WHERE id = ? LIMIT 1", [req.userId],
+        );
+      } catch (err) {
+        if ((err as { code?: string }).code !== "ER_BAD_FIELD_ERROR") throw err;
+        // Obligation demandée mais migration 017 absente : on reste fermé, avec un message clair.
+        res.status(503).json({ code: "ADMIN_2FA_MIGRATION_MISSING", error: "ADMIN_2FA_REQUIRED=1 exige la migration 017 (migrate:mysql)." });
+        return;
+      }
+      if (!factor[0]?.totp_enabled_at) {
+        res.status(403).json({ code: "ADMIN_2FA_REQUIRED", error: "Activez la double authentification dans Paramètres pour accéder au panneau admin." });
+        return;
+      }
+    }
     req.isAdmin = true;
     next();
   } catch (err) {

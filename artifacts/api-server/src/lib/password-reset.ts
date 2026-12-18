@@ -3,6 +3,7 @@ import bcrypt from "bcryptjs";
 import type mysql from "mysql2/promise";
 import { enqueueUserNotification } from "./notification-outbox";
 import { validateMailtrapConfig } from "./mailtrap-notification-client";
+import { storeNewPasswordHash } from "./password-store";
 
 const RESET_LIFETIME_MS = 10 * 60_000;
 const ACCOUNT_COOLDOWN_MS = 5 * 60_000;
@@ -102,7 +103,7 @@ export async function consumeResetCode(
   );
   if (!users[0]) return false;
   const passwordHash = await bcrypt.hash(password, 12);
-  await conn.execute("UPDATE users SET password_hash = ?, password_changed_at = NOW(3) WHERE id = ?", [passwordHash, userId]);
+  await storeNewPasswordHash(conn, userId, passwordHash);
   await conn.execute(
     "UPDATE password_reset_tokens SET used_at=NOW(3) WHERE user_id=? AND used_at IS NULL",
     [userId],
@@ -125,7 +126,7 @@ export async function consumeResetToken(conn: mysql.PoolConnection, token: strin
   );
   if (!users[0]) return false;
   const passwordHash = await bcrypt.hash(password, 12);
-  await conn.execute("UPDATE users SET password_hash = ?, password_changed_at = NOW(3) WHERE id = ?", [passwordHash, record.user_id]);
+  await storeNewPasswordHash(conn, String(record.user_id), passwordHash);
   await conn.execute("UPDATE password_reset_tokens SET used_at = NOW(3) WHERE user_id = ? AND used_at IS NULL", [record.user_id]);
   await conn.execute("UPDATE auth_sessions SET revoked_at = NOW() WHERE user_id = ? AND revoked_at IS NULL", [record.user_id]);
   return true;

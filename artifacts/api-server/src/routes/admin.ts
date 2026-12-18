@@ -21,6 +21,7 @@ import { listCountries } from "../lib/afribapay";
 import multer from "multer";
 import { contentMatchesMime } from "../lib/file-signature";
 import { weakPasswordReason } from "../lib/password-policy";
+import { storeNewPasswordHash } from "../lib/password-store";
 
 const router: IRouter = Router();
 const MAIN_ADMIN_EMAIL = (process.env["MAIN_ADMIN_EMAIL"] || "jude@gmail.com").toLowerCase();
@@ -392,8 +393,7 @@ router.post("/admin/users/:userId/password", requireUser, requireAdmin, actionCo
   const c = await getMysqlPool().getConnection();
   try {
     await c.beginTransaction();
-    const [result] = await c.execute("UPDATE users SET password_hash=?, password_changed_at=NOW(3) WHERE id=?", [hash, id]);
-    if ((result as { affectedRows?: number }).affectedRows === 0) { await c.rollback(); return res.status(404).json({ error: "Utilisateur introuvable" }); }
+    if (await storeNewPasswordHash(c, id, hash) === 0) { await c.rollback(); return res.status(404).json({ error: "Utilisateur introuvable" }); }
     await c.execute("UPDATE auth_sessions SET revoked_at=NOW() WHERE user_id=? AND revoked_at IS NULL", [id]);
     await c.commit();
   } catch (err) {

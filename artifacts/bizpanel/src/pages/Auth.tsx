@@ -34,6 +34,10 @@ const Auth = () => {
 
   const [loginEmail, setLoginEmail] = useState("");
   const [loginPassword, setLoginPassword] = useState("");
+  // Double authentification (comptes admin qui l'ont activée)
+  const [totpStep, setTotpStep] = useState(false);
+  const [totpCode, setTotpCode] = useState("");
+  const [useRecoveryCode, setUseRecoveryCode] = useState(false);
 
   const [username, setUsername] = useState("");
   const [signupEmail, setSignupEmail] = useState("");
@@ -119,9 +123,21 @@ const Auth = () => {
     try {
       const response = await fetch("/api/auth/login", {
         method: "POST", credentials: "include", headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ email: loginEmail, password: loginPassword }),
+        body: JSON.stringify({
+          email: loginEmail,
+          password: loginPassword,
+          ...(totpStep && totpCode.trim()
+            ? (useRecoveryCode ? { recovery_code: totpCode.trim() } : { totp_code: totpCode.replace(/\s/g, "") })
+            : {}),
+        }),
       });
       const data = await response.json().catch(() => ({}));
+      if (response.status === 401 && (data.code === "TOTP_REQUIRED" || data.code === "TOTP_INVALID")) {
+        if (data.code === "TOTP_INVALID") toast.error(data.error || "Code incorrect");
+        setTotpStep(true);
+        setTotpCode("");
+        return;
+      }
       if (response.status === 403 && data.code === "EMAIL_VERIFICATION_REQUIRED") {
         setVerifyEmail(loginEmail.trim().toLowerCase());
         setVerificationPassword(loginPassword);
@@ -132,6 +148,9 @@ const Auth = () => {
         return;
       }
       if (!response.ok) { toast.error(data.error || "Connexion impossible"); return; }
+      setTotpStep(false);
+      setTotpCode("");
+      setUseRecoveryCode(false);
       await refreshProfile();
       toast.success("Connexion réussie !");
       navigate(data.user?.isAdmin ? "/admin" : "/dashboard");
@@ -548,6 +567,34 @@ const Auth = () => {
                   </div>
                 </div>
 
+                {totpStep && (
+                  <div className="rounded-xl border border-orange-200 bg-orange-50 p-3 space-y-2">
+                    <label htmlFor="login-totp" className="flex items-center gap-2 text-sm font-semibold text-gray-800">
+                      <Shield size={16} className="text-orange-500" />
+                      {useRecoveryCode ? "Code de secours" : "Code de votre application d'authentification"}
+                    </label>
+                    <input
+                      id="login-totp"
+                      autoFocus
+                      value={totpCode}
+                      onChange={e => setTotpCode(useRecoveryCode ? e.target.value.toUpperCase() : e.target.value.replace(/[^\d]/g, "").slice(0, 6))}
+                      inputMode={useRecoveryCode ? "text" : "numeric"}
+                      autoComplete="one-time-code"
+                      placeholder={useRecoveryCode ? "XXXXX-XXXXX" : "123456"}
+                      maxLength={useRecoveryCode ? 11 : 6}
+                      required
+                      className="w-full px-4 py-3 rounded-xl border border-gray-300 bg-white focus:outline-none focus:ring-2 focus:ring-orange-400 text-base tracking-widest text-center shadow-sm"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => { setUseRecoveryCode(!useRecoveryCode); setTotpCode(""); }}
+                      className="text-xs text-orange-600 hover:underline font-medium"
+                    >
+                      {useRecoveryCode ? "Utiliser le code de l'application" : "Téléphone indisponible ? Utiliser un code de secours"}
+                    </button>
+                  </div>
+                )}
+
                 <div className="flex items-center justify-between text-sm">
                   <label className="flex items-center gap-2 text-gray-500 cursor-pointer select-none">
                     <input type="checkbox" className="accent-orange-500" />
@@ -567,7 +614,7 @@ const Auth = () => {
                   disabled={loading}
                   className="w-full py-3 rounded-xl bg-gray-900 text-white font-semibold text-sm hover:bg-gray-800 transition disabled:opacity-60 shadow"
                 >
-                  {loading ? "Connexion en cours…" : "Se connecter"}
+                  {loading ? "Connexion en cours…" : totpStep ? "Valider le code" : "Se connecter"}
                 </button>
               </form>
 

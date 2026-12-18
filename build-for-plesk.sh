@@ -61,6 +61,7 @@ cat > dist-deploy/api-server/package.json << 'EOF'
     "import:supabase-users": "node scripts/import-supabase-users.mjs",
     "import:supabase-history": "node scripts/import-supabase-history.mjs",
     "force-password-reset": "node scripts/force-password-reset.mjs",
+    "admin-2fa-reset": "node scripts/admin-2fa-reset.mjs",
     "migrate:mysql": "node scripts/migrate-mysql.mjs",
     "migrate:account-emails": "node scripts/migrate-mysql.mjs --from=008 --to=012"
   },
