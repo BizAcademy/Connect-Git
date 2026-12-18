@@ -79,6 +79,24 @@ export async function enqueueUserNotification(
   );
 }
 
+/**
+ * Sécurité (audit 2026-12) : alerte envoyée à une adresse précise plutôt qu'au
+ * propriétaire d'un compte (ancienne adresse d'un admin, SECURITY_ALERT_EMAIL).
+ */
+export async function enqueueDirectNotification(
+  conn: Pick<PoolConnection, "execute">, recipientEmail: string, key: string, content: Content,
+): Promise<void> {
+  if (!notificationsEnabled()) return;
+  if (!/^[\x21-\x7E]{1,191}$/.test(key)) throw new Error("Invalid notification event key");
+  if (!/^[^\s@]{1,64}@[^\s@]{1,255}$/.test(recipientEmail)) throw new Error("Invalid notification recipient");
+  const payload: NotificationEmail = { ...content, recipient_email: recipientEmail };
+  await conn.execute(
+    `INSERT INTO notification_outbox (event_key,payload_encrypted,expires_at)
+     VALUES (?,?,NULL) ON DUPLICATE KEY UPDATE event_key=event_key`,
+    [key, encryptNotification(payload)],
+  );
+}
+
 /** Retarget unsent messages without changing the frozen payload of an existing event. */
 export async function requeuePendingNotificationsForEmailChange(
   conn: PoolConnection, previousEmail: string, nextEmail: string,

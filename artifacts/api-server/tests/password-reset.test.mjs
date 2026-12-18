@@ -145,12 +145,13 @@ await build({
   plugins: [{
     name: "mock-auth-dependencies",
     setup(build) {
-      build.onResolve({ filter: /^\.\.\/lib\/(mysql|auth|referrals|notification-outbox|signup-verification)$/ }, ({ path }) => ({ path, namespace: "mock" }));
+      build.onResolve({ filter: /^\.\.\/lib\/(mysql|auth|referrals|notification-outbox|signup-verification|admin-watch)$/ }, ({ path }) => ({ path, namespace: "mock" }));
       build.onResolve({ filter: /^\.\/(notification-outbox|mailtrap-notification-client)$/ }, ({ path }) => ({ path, namespace: "mock" }));
       build.onLoad({ filter: /.*/, namespace: "mock" }, ({ path }) => ({
         contents: path.endsWith("/mysql") ? "export const getMysqlPool = () => globalThis.__resetTest.pool;" :
           path.endsWith("/auth") ? "export const requireUser = (_req,_res,next) => next();" :
           path.endsWith("/referrals") ? "export const normalizeCode = x => x;" :
+          path.endsWith("/admin-watch") ? "export const queueAdminLoginAlert = async () => {};" :
           path.endsWith("/mailtrap-notification-client") ? "export const validateMailtrapConfig = () => ({ apiToken: 'test-trusted-server-secret', fromEmail: 'test@example.com', fromName: 'Tests' });" :
           path.endsWith("/signup-verification") ? `
             export async function queueSignupVerification(_conn, id) {

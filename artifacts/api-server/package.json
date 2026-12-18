@@ -15,7 +15,8 @@
     "import:supabase-history": "node ./scripts/import-supabase-history.mjs",
     "test:integration:money-earnings": "pnpm run build && node ./dist/scripts/integration-money-earnings.mjs",
     "force-password-reset": "node ./scripts/force-password-reset.mjs",
-    "admin-2fa-reset": "node ./scripts/admin-2fa-reset.mjs"
+    "admin-2fa-reset": "node ./scripts/admin-2fa-reset.mjs",
+    "admin-list": "node ./scripts/admin-list.mjs"
   },
   "dependencies": {
     "@workspace/api-zod": "workspace:*",

@@ -11,6 +11,7 @@ import { consumeResetCode, consumeResetToken, queuePasswordReset, reserveResetRe
 import { ensureSignupVerification, queueSignupVerification, resendSignupVerification, verifySignupEmail } from "../lib/signup-verification";
 import { weakPasswordReason } from "../lib/password-policy";
 import { consumeRecoveryCode, consumeTotpCode, loadTwoFactorState } from "../lib/admin-2fa";
+import { queueAdminLoginAlert } from "../lib/admin-watch";
 
 const router = Router();
 const COOKIE = "bb_session";
@@ -322,6 +323,7 @@ router.post("/auth/login", authLimiter, loginAccountLimiter, async (req: AuthedR
     // Sécurité (audit 2026-12) : un admin qui a activé la double
     // authentification doit aussi donner le code de son application, ou un
     // code de secours. Le mot de passe seul ne suffit plus.
+    let loginMethod: "password" | "totp" | "recovery" = "password";
     if (user.is_admin) {
       const twoFactor = await loadTwoFactorState(connection, String(user.id));
       if (twoFactor?.enabledAt) {
@@ -338,6 +340,7 @@ router.post("/auth/login", authLimiter, loginAccountLimiter, async (req: AuthedR
           await connection.rollback();
           return res.status(401).json({ code: "TOTP_INVALID", error: "Code de double authentification incorrect." });
         }
+        loginMethod = totpCode ? "totp" : "recovery";
       }
     }
     if (!user.email_verified_at && !user.is_admin) {
@@ -360,6 +363,16 @@ router.post("/auth/login", authLimiter, loginAccountLimiter, async (req: AuthedR
       );
     }
     const sessionToken = await createSessionToken(user.id, req, connection);
+    if (user.is_admin) {
+      // Sécurité (audit 2026-12) : chaque connexion admin est signalée par email.
+      // Un échec d'envoi ne doit pas bloquer l'admin : il est seulement journalisé.
+      try {
+        await queueAdminLoginAlert(connection, { id: String(user.id), email: String(user.email) },
+          { ip: req.ip, userAgent: req.get("user-agent") ?? undefined, method: loginMethod });
+      } catch (err) {
+        req.log.error({ err }, "admin login alert could not be queued");
+      }
+    }
     await connection.commit();
     setSessionCookie(res, sessionToken);
     return res.json({ user: publicUser(user) });

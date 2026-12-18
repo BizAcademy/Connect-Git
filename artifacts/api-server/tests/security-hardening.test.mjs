@@ -15,6 +15,7 @@ after(() => rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 5
 const mocks = {
   "./logger": "export const logger={info(){},warn(){},error(){globalThis.__errors=(globalThis.__errors||0)+1;}};",
   "./mysql": "export const getMysqlPool=()=>{throw new Error('Live DB prohibited');};",
+  "./notification-outbox": "export const enqueueDirectNotification=async()=>{};export const enqueueUserNotification=async()=>{};export const notificationsEnabled=()=>false;",
   "./afribapay": `
     export const isSuccessStatus=s=>String(s).toUpperCase()==='SUCCESS';
     export const getPaymentStatus=async()=>{
@@ -30,7 +31,7 @@ async function load(entry, name) {
     plugins: [{
       name: "mocks",
       setup(b) {
-        b.onResolve({ filter: /^\.\/(logger|mysql|afribapay)$/ }, args => ({ path: args.path, namespace: "mock" }));
+        b.onResolve({ filter: /^\.\/(logger|mysql|afribapay|notification-outbox)$/ }, args => ({ path: args.path, namespace: "mock" }));
         b.onLoad({ filter: /.*/, namespace: "mock" }, args => ({ contents: mocks[args.path], loader: "js" }));
       },
     }],
@@ -177,4 +178,30 @@ test("les codes de secours sont uniques, lisibles et hachés", () => {
   for (const code of codes) assert.match(code, /^[A-HJ-NP-Z2-9]{5}-[A-HJ-NP-Z2-9]{5}$/);
   assert.equal(twoFactor.hashRecoveryCode(codes[0]), twoFactor.hashRecoveryCode(codes[0].toLowerCase().replace("-", " ")));
   assert.notEqual(twoFactor.hashRecoveryCode(codes[0]), twoFactor.hashRecoveryCode(codes[1]));
+});
+
+const watch = await load("src/lib/admin-watch.ts", "admin-watch");
+
+test("surveillance admin : ajout, retrait, email changé et 2FA coupée sont détectés", () => {
+  const a = { user_id: "a", email: "patron@bca.cm", totp: true };
+  const b = { user_id: "b", email: "assistant@bca.cm", totp: false };
+  const same = watch.diffAdmins([a, b], [b, a]);
+  assert.equal(watch.hasChanges(same), false);
+
+  const intrus = { user_id: "x", email: "intrus@mail.test", totp: false };
+  const changes = watch.diffAdmins([a, b], [{ ...a, email: "pirate@mail.test", totp: false }, intrus]);
+  assert.deepEqual(changes.added.map((x) => x.user_id), ["x"]);
+  assert.deepEqual(changes.removed.map((x) => x.user_id), ["b"]);
+  assert.equal(changes.emailChanged[0].before.email, "patron@bca.cm");
+  assert.deepEqual(changes.twoFactorOff.map((x) => x.user_id), ["a"]);
+  const { lines, summary } = watch.describeChanges(changes);
+  assert.match(lines["Nouveau(x) admin(s)"], /intrus@mail\.test/);
+  assert.match(lines["Email d'admin modifié"], /patron@bca\.cm → pirate@mail\.test/);
+  assert.match(summary, /ajouté/);
+});
+
+test("surveillance admin : adresse d'alerte validée", () => {
+  assert.equal(watch.alertEmailFromEnv({ SECURITY_ALERT_EMAIL: " Contact@BizConnectAcademy.com " }), "contact@bizconnectacademy.com");
+  assert.equal(watch.alertEmailFromEnv({ SECURITY_ALERT_EMAIL: "pas-un-email" }), null);
+  assert.equal(watch.alertEmailFromEnv({}), null);
 });

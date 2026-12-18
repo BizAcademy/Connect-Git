@@ -79,6 +79,8 @@ SESSION_SECRET=<secret aléatoire long>
 # Facultatif — double authentification admin (voir plus bas)
 TOTP_ENCRYPTION_KEY=<secret aléatoire long, différent de SESSION_SECRET>
 ADMIN_2FA_REQUIRED=1
+# Facultatif — alertes de sécurité par email (voir plus bas)
+SECURITY_ALERT_EMAIL=<adresse qui reçoit une copie de chaque alerte>
 ```
 
 Pour l'inscription avec code, l'application Node.js vérifie précisément `MAILTRAP_API_TOKEN` et `MAILTRAP_FROM_EMAIL`. Les variables `BCA_NOTIFICATION_*` ne les remplacent pas. `BCA_NOTIFICATION_APP_URL` peut remplacer `NOTIFICATION_APP_URL` pour les liens des e-mails de compte.
@@ -96,6 +98,18 @@ Pour l'inscription avec code, l'application Node.js vérifie précisément `MAIL
 4. Une fois chaque admin équipé, ajouter `ADMIN_2FA_REQUIRED=1` puis **Restart** : un admin sans 2FA ne verra plus que la page d'activation.
 
 Téléphone ET codes de secours perdus : **Run script** → `run admin-2fa-reset -- --email=<email admin>` (simulation), puis la même commande avec `--apply`. La 2FA du compte est retirée et ses sessions fermées ; la réactiver aussitôt.
+
+---
+
+## Surveillance des comptes admin
+
+1. Appliquer la migration une fois : **Run script** → `run migrate:mysql -- --from=018 --to=018`, puis **Restart**.
+2. Environ 30 secondes après le démarrage, chaque admin reçoit un email « surveillance des comptes admin activée » avec la liste des admins : vérifier qu'aucun compte n'est inconnu.
+3. Ensuite, toutes les 5 minutes, le site compare la liste des admins à la précédente. Un admin ajouté ou retiré, un email d'admin modifié ou une double authentification coupée déclenche un email, même si le changement a été fait directement dans la base. L'alerte part à l'adresse connue avant le changement.
+4. Chaque connexion réussie au panneau admin envoie aussi un email (date, IP, navigateur, méthode). `ADMIN_LOGIN_ALERTS=0` coupe cet email.
+5. `SECURITY_ALERT_EMAIL` (facultatif) reçoit une copie de chaque alerte : de préférence une adresse hors du serveur, pour qu'un intrus sur l'hébergement ne puisse pas la lire ni la supprimer.
+
+Vérifier à tout moment : **Run script** → `run admin-list` (les admins, leur 2FA, leur dernière connexion), ou `run admin-list -- --journal` (plus les 20 dernières actions admin).
 
 ---
 

@@ -49958,6 +49958,17 @@ async function enqueueUserNotification(conn, userId, key2, content) {
     [key2, encryptNotification(payload), expires]
   );
 }
+async function enqueueDirectNotification(conn, recipientEmail, key2, content) {
+  if (!notificationsEnabled()) return;
+  if (!/^[\x21-\x7E]{1,191}$/.test(key2)) throw new Error("Invalid notification event key");
+  if (!/^[^\s@]{1,64}@[^\s@]{1,255}$/.test(recipientEmail)) throw new Error("Invalid notification recipient");
+  const payload = { ...content, recipient_email: recipientEmail };
+  await conn.execute(
+    `INSERT INTO notification_outbox (event_key,payload_encrypted,expires_at)
+     VALUES (?,?,NULL) ON DUPLICATE KEY UPDATE event_key=event_key`,
+    [key2, encryptNotification(payload)]
+  );
+}
 async function requeuePendingNotificationsForEmailChange(conn, previousEmail, nextEmail) {
   const [pending] = await conn.execute(
     `SELECT event_key,payload_encrypted,expires_at FROM notification_outbox
@@ -97028,7 +97039,7 @@ async function requireAdmin(req, res, next) {
 
 // src/routes/health.ts
 var router = (0, import_express.Router)();
-var BUILD_TIME = "2026-12-18T22:55:48.973Z";
+var BUILD_TIME = "2026-12-18T23:56:25.176Z";
 router.get("/healthz", async (_req, res) => {
   try {
     await getMysqlPool().query("SELECT 1");
@@ -103153,6 +103164,183 @@ async function replaceRecoveryCodes(db, userId) {
   return codes;
 }
 
+// src/lib/admin-watch.ts
+init_mysql();
+init_logger();
+init_notification_outbox();
+import { randomUUID as randomUUID4 } from "node:crypto";
+var INTERVAL_MS = 5 * 60 * 1e3;
+var FIRST_RUN_DELAY_MS = 30 * 1e3;
+var LOCK_NAME = "buzzbooster_admin_watch";
+function diffAdmins(known, current) {
+  const before = new Map(known.map((admin) => [admin.user_id, admin]));
+  const now = new Map(current.map((admin) => [admin.user_id, admin]));
+  return {
+    added: current.filter((admin) => !before.has(admin.user_id)),
+    removed: known.filter((admin) => !now.has(admin.user_id)),
+    emailChanged: current.filter((admin) => before.has(admin.user_id) && before.get(admin.user_id).email !== admin.email).map((admin) => ({ before: before.get(admin.user_id), after: admin })),
+    twoFactorOff: current.filter((admin) => before.get(admin.user_id)?.totp === true && !admin.totp)
+  };
+}
+function hasChanges(changes) {
+  return Object.values(changes).some((list) => list.length > 0);
+}
+function alertEmailFromEnv(env = process.env) {
+  const value = env["SECURITY_ALERT_EMAIL"]?.trim().toLowerCase();
+  return value && /^[^\s@]{1,64}@[^\s@]{1,255}$/.test(value) ? value : null;
+}
+function alertTime(date = /* @__PURE__ */ new Date()) {
+  const timeZone = process.env["ALERT_TIMEZONE"]?.trim() || "Africa/Douala";
+  try {
+    return date.toLocaleString("fr-FR", { timeZone, dateStyle: "full", timeStyle: "medium" }) + ` (${timeZone})`;
+  } catch {
+    return date.toISOString();
+  }
+}
+function describeChanges(changes) {
+  const lines = {};
+  const parts = [];
+  if (changes.added.length) {
+    lines["Nouveau(x) admin(s)"] = changes.added.map((a) => a.email).join(", ");
+    parts.push(`${changes.added.length} compte(s) admin ajout\xE9(s)`);
+  }
+  if (changes.removed.length) {
+    lines["Admin(s) retir\xE9(s)"] = changes.removed.map((a) => a.email).join(", ");
+    parts.push(`${changes.removed.length} compte(s) admin retir\xE9(s)`);
+  }
+  if (changes.emailChanged.length) {
+    lines["Email d'admin modifi\xE9"] = changes.emailChanged.map((c) => `${c.before.email} \u2192 ${c.after.email}`).join(", ");
+    parts.push("un email d'admin modifi\xE9");
+  }
+  if (changes.twoFactorOff.length) {
+    lines["Double authentification coup\xE9e"] = changes.twoFactorOff.map((a) => a.email).join(", ");
+    parts.push("une double authentification d\xE9sactiv\xE9e");
+  }
+  lines["D\xE9tect\xE9 le"] = alertTime();
+  return { lines, summary: parts.join(", ") };
+}
+async function currentAdmins(conn) {
+  const query = (withTotp) => conn.execute(
+    `SELECT u.id AS user_id, u.email, ${withTotp ? "u.totp_enabled_at IS NOT NULL" : "0"} AS totp
+       FROM user_roles r JOIN users u ON u.id = r.user_id
+      WHERE r.role = 'admin' ORDER BY u.id`
+  );
+  let rows;
+  try {
+    [rows] = await query(true);
+  } catch (err) {
+    if (err.code !== "ER_BAD_FIELD_ERROR") throw err;
+    [rows] = await query(false);
+  }
+  return rows.map((row) => ({ user_id: String(row["user_id"]), email: String(row["email"]).toLowerCase(), totp: Number(row["totp"]) === 1 }));
+}
+async function runAdminWatch() {
+  const conn = await getMysqlPool().getConnection();
+  let locked = false;
+  try {
+    const [lockRows] = await conn.query("SELECT GET_LOCK(?, 0) AS ok", [LOCK_NAME]);
+    locked = Number(lockRows[0]?.["ok"]) === 1;
+    if (!locked) return "skipped";
+    await conn.beginTransaction();
+    const [knownRows] = await conn.execute(
+      "SELECT user_id, email, totp_enabled FROM security_admin_watch ORDER BY user_id"
+    );
+    const known = knownRows.map((row) => ({ user_id: String(row["user_id"]), email: String(row["email"]), totp: Number(row["totp_enabled"]) === 1 }));
+    const current = await currentAdmins(conn);
+    const firstRun = known.length === 0;
+    const changes = diffAdmins(known, current);
+    if (!firstRun && !hasChanges(changes)) {
+      await conn.commit();
+      return "unchanged";
+    }
+    const recipients = new Set((firstRun ? current : known).map((admin) => admin.email));
+    const extra = alertEmailFromEnv();
+    if (extra) recipients.add(extra);
+    const runId = randomUUID4();
+    const content = firstRun ? {
+      subject: "BUZZ BOOSTER : surveillance des comptes admin activ\xE9e",
+      title: "Surveillance des comptes admin activ\xE9e",
+      message: `Le site surveille d\xE9sormais les comptes admin. Voici les ${current.length} compte(s) qui ont le r\xF4le admin aujourd'hui. Si un de ces comptes ne vous dit rien, retirez-lui le r\xF4le admin tout de suite.`,
+      category: "security",
+      details: { "Comptes admin": current.map((a) => a.email).join(", ") || "aucun", "V\xE9rifi\xE9 le": alertTime() },
+      note: "Vous recevrez un email \xE0 chaque admin ajout\xE9 ou retir\xE9, \xE0 chaque email d'admin modifi\xE9 et \xE0 chaque double authentification d\xE9sactiv\xE9e."
+    } : (() => {
+      const { lines, summary } = describeChanges(changes);
+      return {
+        subject: "Alerte s\xE9curit\xE9 BUZZ BOOSTER : comptes admin modifi\xE9s",
+        title: "Les comptes admin ont chang\xE9",
+        message: `Changement d\xE9tect\xE9 : ${summary}. Si ce n'est pas vous, quelqu'un a acc\xE8s \xE0 votre base de donn\xE9es ou \xE0 votre h\xE9bergement.`,
+        category: "security",
+        details: lines,
+        note: "Si ce n'est pas vous : retirez le r\xF4le admin en trop (table user_roles), changez les mots de passe de Plesk, de la base MySQL et de votre compte admin, puis lancez \xAB run admin-list \xBB dans Plesk pour v\xE9rifier."
+      };
+    })();
+    let index = 0;
+    for (const email of recipients) {
+      await enqueueDirectNotification(conn, email, `admin-watch-${runId}-${index++}`, content);
+    }
+    await conn.execute("DELETE FROM security_admin_watch");
+    for (const admin of current) {
+      await conn.execute(
+        "INSERT INTO security_admin_watch (user_id, email, totp_enabled) VALUES (?, ?, ?)",
+        [admin.user_id, admin.email, admin.totp ? 1 : 0]
+      );
+    }
+    await conn.commit();
+    if (firstRun) logger.info({ admins: current.length }, "admin watch initialized");
+    else logger.warn({ ...describeChanges(changes).lines, notified: recipients.size }, "admin accounts changed");
+    if (!notificationsEnabled()) logger.warn("admin watch: email notifications are not configured, alert only in logs");
+    return firstRun ? "initialized" : "changed";
+  } catch (err) {
+    await conn.rollback().catch(() => void 0);
+    throw err;
+  } finally {
+    if (locked) await conn.query("SELECT RELEASE_LOCK(?)", [LOCK_NAME]).catch(() => void 0);
+    conn.release();
+  }
+}
+var warnedMissingTable = false;
+function startAdminWatch() {
+  const tick = () => {
+    runAdminWatch().catch((err) => {
+      if (err.code === "ER_NO_SUCH_TABLE") {
+        if (!warnedMissingTable) logger.warn("admin watch disabled until migration 018 is applied");
+        warnedMissingTable = true;
+        return;
+      }
+      logger.error({ err }, "admin watch failed");
+    });
+  };
+  setTimeout(tick, FIRST_RUN_DELAY_MS).unref();
+  setInterval(tick, INTERVAL_MS).unref();
+}
+async function queueAdminLoginAlert(conn, user, context) {
+  if (process.env["ADMIN_LOGIN_ALERTS"] === "0") return;
+  const method = {
+    totp: "mot de passe + code de l'application",
+    recovery: "mot de passe + code de secours",
+    password: "mot de passe seul (double authentification inactive)"
+  }[context.method];
+  const content = {
+    subject: "Connexion au panneau admin BUZZ BOOSTER",
+    title: "Nouvelle connexion admin",
+    message: "Une connexion au compte admin vient de r\xE9ussir. Si c'est vous, il n'y a rien \xE0 faire.",
+    category: "security",
+    details: {
+      Compte: user.email,
+      Date: alertTime(),
+      "Adresse IP": (context.ip || "inconnue").slice(0, 64),
+      Navigateur: (context.userAgent || "inconnu").slice(0, 160),
+      V\u00E9rification: method
+    },
+    note: "Si ce n'est pas vous : utilisez tout de suite \xAB Mot de passe oubli\xE9 \xBB pour changer le mot de passe (toutes les sessions seront ferm\xE9es), puis r\xE9g\xE9n\xE9rez vos codes de secours dans Admin \u2192 Param\xE8tres."
+  };
+  const id = randomUUID4();
+  await enqueueUserNotification(conn, user.id, `admin-login-${id}`, content);
+  const extra = alertEmailFromEnv();
+  if (extra && extra !== user.email.toLowerCase()) await enqueueDirectNotification(conn, extra, `admin-login-${id}-copy`, content);
+}
+
 // src/routes/auth.ts
 var router11 = (0, import_express11.Router)();
 var COOKIE = "bb_session";
@@ -103443,6 +103631,7 @@ router11.post("/auth/login", authLimiter, loginAccountLimiter, async (req, res) 
       await connection.rollback();
       return invalid();
     }
+    let loginMethod = "password";
     if (user.is_admin) {
       const twoFactor = await loadTwoFactorState(connection, String(user.id));
       if (twoFactor?.enabledAt) {
@@ -103457,6 +103646,7 @@ router11.post("/auth/login", authLimiter, loginAccountLimiter, async (req, res) 
           await connection.rollback();
           return res.status(401).json({ code: "TOTP_INVALID", error: "Code de double authentification incorrect." });
         }
+        loginMethod = totpCode ? "totp" : "recovery";
       }
     }
     if (!user.email_verified_at && !user.is_admin) {
@@ -103479,6 +103669,17 @@ router11.post("/auth/login", authLimiter, loginAccountLimiter, async (req, res) 
       );
     }
     const sessionToken = await createSessionToken(user.id, req, connection);
+    if (user.is_admin) {
+      try {
+        await queueAdminLoginAlert(
+          connection,
+          { id: String(user.id), email: String(user.email) },
+          { ip: req.ip, userAgent: req.get("user-agent") ?? void 0, method: loginMethod }
+        );
+      } catch (err) {
+        req.log.error({ err }, "admin login alert could not be queued");
+      }
+    }
     await connection.commit();
     setSessionCookie(res, sessionToken);
     return res.json({ user: publicUser(user) });
@@ -104721,7 +104922,7 @@ async function purgeSensitiveSettingRows() {
 // src/lib/security-maintenance.ts
 init_mysql();
 init_logger();
-var INTERVAL_MS = 6 * 60 * 60 * 1e3;
+var INTERVAL_MS2 = 6 * 60 * 60 * 1e3;
 var BATCH = 5e3;
 var CLEANUPS = [
   {
@@ -104762,7 +104963,7 @@ function startSecurityMaintenance() {
     void runSecurityMaintenance();
   };
   setTimeout(run, 6e4).unref();
-  setInterval(run, INTERVAL_MS).unref();
+  setInterval(run, INTERVAL_MS2).unref();
 }
 
 // src/lib/order-status-poller.ts
@@ -105297,6 +105498,7 @@ app_default.listen(port, async (err) => {
   }
   startSupportCleanup();
   startSecurityMaintenance();
+  startAdminWatch();
   startNotificationWorker();
   void purgeSensitiveSettingRows();
   await loadUsdRatesAtStartup();

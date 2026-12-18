@@ -19,6 +19,7 @@ import { logger } from "./lib/logger";
 import { startSupportCleanup } from "./lib/support";
 import { purgeSensitiveSettingRows } from "./lib/settings-cleanup";
 import { startSecurityMaintenance } from "./lib/security-maintenance";
+import { startAdminWatch } from "./lib/admin-watch";
 import { startOrderStatusPoller } from "./lib/order-status-poller";
 import { startMissedRefundScanner } from "./lib/missed-refund-scanner";
 import { startPendingPaymentScanner } from "./lib/pending-payment-scanner";
@@ -75,6 +76,7 @@ app.listen(port, async (err) => {
   }
   startSupportCleanup();
   startSecurityMaintenance();
+  startAdminWatch();
   startNotificationWorker();
   void purgeSensitiveSettingRows();
   // Load admin-configured USD→local pricing from the DB BEFORE warming the
