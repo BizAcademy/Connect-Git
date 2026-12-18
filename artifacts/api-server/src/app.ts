@@ -103,6 +103,19 @@ app.use(cors({
   credentials: true,
 }));
 
+// Sécurité (audit 2026-12, OWASP A01 / CSRF) : une action qui modifie des
+// données (POST, PUT, PATCH, DELETE) venant d'un navigateur doit partir d'une
+// page de BUZZ BOOSTER. Les navigateurs envoient toujours l'en-tête Origin sur
+// ces requêtes ; les webhooks des prestataires n'en envoient pas et passent.
+const UNSAFE_METHODS = new Set(["POST", "PUT", "PATCH", "DELETE"]);
+app.use("/api", (req, res, next) => {
+  if (!UNSAFE_METHODS.has(req.method)) return next();
+  const origin = req.get("origin");
+  if (!origin || allowedOrigins.has(origin) || origin === `${req.protocol}://${req.get("host")}`) return next();
+  req.log.warn({ origin, path: req.originalUrl.split("?")[0] }, "cross-site write blocked");
+  return res.status(403).json({ error: "Origine non autorisée" });
+});
+
 // Rate limiting — 600 requêtes/minute par IP sur toutes les routes /api.
 // 100/min était trop serré : le panneau admin interroge plusieurs endpoints
 // en continu (solde total toutes les 15 s, listes, badges…), plusieurs onglets
@@ -135,9 +148,14 @@ function captureRawBody(req: Request, _res: unknown, buf: Buffer) {
   }
 }
 
-// Allow up to 8 MB JSON payloads to accommodate base64-encoded support images (≤5 MB raw)
-app.use(express.json({ limit: "8mb", verify: captureRawBody }));
-app.use(express.urlencoded({ extended: true, limit: "8mb" }));
+// Sécurité (audit 2026-12, OWASP API4) : 8 Mo seulement là où des images
+// arrivent en base64 (support, avatar, panneau admin). Partout ailleurs, 1 Mo
+// suffit et empêche d'épuiser la mémoire du serveur avec de gros envois.
+const LARGE_BODY_PATHS = [/^\/api\/admin\//, /^\/api\/support\/messages$/, /^\/api\/profile\/avatar$/];
+const largeJson = express.json({ limit: "8mb", verify: captureRawBody });
+const smallJson = express.json({ limit: "1mb", verify: captureRawBody });
+app.use((req, res, next) => (LARGE_BODY_PATHS.some((pattern) => pattern.test(req.path)) ? largeJson : smallJson)(req, res, next));
+app.use(express.urlencoded({ extended: true, limit: "1mb" }));
 app.use(cookieParser());
 
 // Sécurité (audit 2026-12, F1) : diagnostic réservé au serveur (clé de service).

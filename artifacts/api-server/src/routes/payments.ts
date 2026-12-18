@@ -86,6 +86,16 @@ async function persistAfribapayProviderFees(paymentId: string, payload: unknown,
 
 const findPaymentByOrderId = fetchPaymentByOrderId;
 
+// Sécurité (audit 2026-12) : le client n'est redirigé que vers une page de
+// paiement en HTTPS, sans identifiants dans l'adresse.
+function safeCheckoutUrl(value: unknown): string | undefined {
+  if (typeof value !== "string" || !value) return undefined;
+  try {
+    const url = new URL(value);
+    return url.protocol === "https:" && !url.username && !url.password ? url.href : undefined;
+  } catch { return undefined; }
+}
+
 function generateOrderId(userId: string): string {
   const ts = Date.now().toString(36);
   const rnd = Math.random().toString(36).slice(2, 8);
@@ -320,8 +330,8 @@ router.post("/payments/initiate", requireUser, async (req: AuthedRequest, res) =
       message: result.message
         || "Confirmez la transaction sur votre téléphone (code USSD ou notification mobile money).",
       // Wave operators: URL to open in the Wave app for payment confirmation
-      wave_redirect_url: result.redirect_url || undefined,
-      payment_redirect_url: result.redirect_url || undefined,
+      wave_redirect_url: safeCheckoutUrl(result.redirect_url),
+      payment_redirect_url: safeCheckoutUrl(result.redirect_url),
       // Fee info for the frontend to display
       credit_amount: amount,
       fee_amount: feeAmount,

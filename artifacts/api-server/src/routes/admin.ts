@@ -20,6 +20,7 @@ import { deleteOperatorLogo, fetchOperatorLogos, uploadOperatorLogoFile } from "
 import { listCountries } from "../lib/afribapay";
 import multer from "multer";
 import { contentMatchesMime } from "../lib/file-signature";
+import { weakPasswordReason } from "../lib/password-policy";
 
 const router: IRouter = Router();
 const MAIN_ADMIN_EMAIL = (process.env["MAIN_ADMIN_EMAIL"] || "jude@gmail.com").toLowerCase();
@@ -399,6 +400,8 @@ router.post("/admin/users/:userId/password", requireUser, requireAdmin, actionCo
   if (!/^[0-9a-f-]{36}$/i.test(id)) return res.status(400).json({ error: "user_id invalide" });
   const pass = String(req.body?.password || "");
   if (pass.length < 8 || pass.length > 200) return res.status(400).json({ error: "Le mot de passe doit contenir entre 8 et 200 caractères" });
+  const weak = weakPasswordReason(pass);
+  if (weak) return res.status(400).json({ error: weak });
   const hash = await bcrypt.hash(pass, 12);
   const c = await getMysqlPool().getConnection();
   try {
