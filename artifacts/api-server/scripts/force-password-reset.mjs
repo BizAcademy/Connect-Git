@@ -6,6 +6,8 @@
 // Usage, depuis artifacts/api-server (variables MYSQL_* de production chargées) :
 //   node scripts/force-password-reset.mjs /chemin/vers/comptes-exposes.txt          → simulation
 //   node scripts/force-password-reset.mjs /chemin/vers/comptes-exposes.txt --apply  → exécution
+//   Ajouter --only-unchanged pour ne viser que les comptes qui n'ont pas changé
+//   leur mot de passe depuis la migration 016 (colonne password_changed_at).
 //
 // Le fichier contient un identifiant de compte (UUID) par ligne. Ne le placez
 // JAMAIS dans le dépôt Git.
@@ -14,12 +16,13 @@ import crypto from "node:crypto";
 import bcrypt from "bcryptjs";
 import mysql from "mysql2/promise";
 
-const [file, flag] = process.argv.slice(2);
-if (!file) {
-  console.error("Usage : node scripts/force-password-reset.mjs <fichier-identifiants> [--apply]");
+const [file, ...flags] = process.argv.slice(2);
+if (!file || flags.some((flag) => !["--apply", "--only-unchanged"].includes(flag))) {
+  console.error("Usage : node scripts/force-password-reset.mjs <fichier-identifiants> [--apply] [--only-unchanged]");
   process.exit(1);
 }
-const apply = flag === "--apply";
+const apply = flags.includes("--apply");
+const onlyUnchanged = flags.includes("--only-unchanged");
 const ids = [...new Set(fs.readFileSync(file, "utf8").split(/\s+/).filter(Boolean))];
 const invalid = ids.filter((id) => !/^[0-9a-f-]{36}$/i.test(id));
 if (invalid.length) {
@@ -36,9 +39,14 @@ const db = await mysql.createConnection({
 });
 
 try {
-  const [rows] = await db.query("SELECT id FROM users WHERE id IN (?)", [ids]);
+  const [rows] = await db.query(
+    onlyUnchanged
+      ? "SELECT id FROM users WHERE id IN (?) AND password_changed_at IS NULL"
+      : "SELECT id FROM users WHERE id IN (?)",
+    [ids],
+  );
   const found = new Set(rows.map((row) => String(row.id)));
-  console.log(`${ids.length} identifiants lus, ${found.size} comptes trouvés dans la base.`);
+  console.log(`${ids.length} identifiants lus, ${found.size} comptes ${onlyUnchanged ? "sans changement de mot de passe" : "trouvés dans la base"}.`);
   if (!apply) {
     console.log("Simulation seulement. Ajoutez --apply pour réinitialiser ces comptes.");
     process.exit(0);

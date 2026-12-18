@@ -29303,7 +29303,7 @@ var require_redact = __commonJS({
       } = options;
       validatePaths(paths);
       const pathStructure = buildPathStructure(paths);
-      return function redact(obj) {
+      return function redact2(obj) {
         if (strict && (obj === null || typeof obj !== "object")) {
           if (obj === null || obj === void 0) {
             return serialize ? serialize(obj) : obj;
@@ -32689,7 +32689,7 @@ var require_pino = __commonJS({
       const { opts, stream } = normalize(instance, caller(), ...args);
       if (opts.level && typeof opts.level === "string" && DEFAULT_LEVELS[opts.level.toLowerCase()] !== void 0) opts.level = opts.level.toLowerCase();
       const {
-        redact,
+        redact: redact2,
         crlf,
         serializers: serializers2,
         timestamp,
@@ -32723,8 +32723,8 @@ var require_pino = __commonJS({
       const stringifyFn = stringify.bind({
         [stringifySafeSym]: stringifySafe
       });
-      const stringifiers = redact ? redaction(redact, stringifyFn) : {};
-      const formatOpts = redact ? { stringify: stringifiers[redactFmtSym] } : { stringify: stringifyFn };
+      const stringifiers = redact2 ? redaction(redact2, stringifyFn) : {};
+      const formatOpts = redact2 ? { stringify: stringifiers[redactFmtSym] } : { stringify: stringifyFn };
       const end = "}" + (crlf ? "\r\n" : "\n");
       const coreChindings = asChindings.bind(null, {
         [chindingsSym]: "",
@@ -92478,7 +92478,7 @@ async function requireAdmin(req, res, next) {
 
 // src/routes/health.ts
 var router = (0, import_express.Router)();
-var BUILD_TIME = "2026-12-18T19:09:03.911Z";
+var BUILD_TIME = "2026-12-18T22:38:07.758Z";
 router.get("/healthz", async (_req, res) => {
   try {
     await getMysqlPool().query("SELECT 1");
@@ -95786,22 +95786,6 @@ var advertisementTableReady = null;
 async function ensureAdvertisementTable() {
   if (!advertisementTableReady) {
     advertisementTableReady = (async () => {
-      await getMysqlPool().query(
-        `CREATE TABLE IF NOT EXISTS dashboard_advertisement (
-          id TINYINT UNSIGNED NOT NULL DEFAULT 1,
-          active BOOLEAN NOT NULL DEFAULT FALSE,
-          title VARCHAR(255) NULL,
-          message_segments JSON NULL,
-          image_data LONGTEXT NULL,
-          contact_label VARCHAR(120) NULL,
-          contact_url VARCHAR(500) NULL,
-          updated_by CHAR(36) NULL,
-          created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
-          updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
-          PRIMARY KEY (id),
-          CONSTRAINT dashboard_advertisement_singleton CHECK (id = 1)
-        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`
-      );
       await getMysqlPool().query("INSERT IGNORE INTO dashboard_advertisement (id,active) VALUES (1,FALSE)");
     })().catch((err) => {
       advertisementTableReady = null;
@@ -96231,7 +96215,7 @@ router3.post("/admin/users/:userId/password", requireUser, requireAdmin, actionC
   const c = await getMysqlPool().getConnection();
   try {
     await c.beginTransaction();
-    const [result] = await c.execute("UPDATE users SET password_hash=? WHERE id=?", [hash2, id]);
+    const [result] = await c.execute("UPDATE users SET password_hash=?, password_changed_at=NOW(3) WHERE id=?", [hash2, id]);
     if (result.affectedRows === 0) {
       await c.rollback();
       return res.status(404).json({ error: "Utilisateur introuvable" });
@@ -98413,7 +98397,7 @@ async function consumeResetCode(conn, userId, code, password) {
   );
   if (!users[0]) return false;
   const passwordHash = await bcryptjs_default.hash(password, 12);
-  await conn.execute("UPDATE users SET password_hash = ? WHERE id = ?", [passwordHash, userId]);
+  await conn.execute("UPDATE users SET password_hash = ?, password_changed_at = NOW(3) WHERE id = ?", [passwordHash, userId]);
   await conn.execute(
     "UPDATE password_reset_tokens SET used_at=NOW(3) WHERE user_id=? AND used_at IS NULL",
     [userId]
@@ -98434,7 +98418,7 @@ async function consumeResetToken(conn, token2, password) {
   );
   if (!users[0]) return false;
   const passwordHash = await bcryptjs_default.hash(password, 12);
-  await conn.execute("UPDATE users SET password_hash = ? WHERE id = ?", [passwordHash, record2.user_id]);
+  await conn.execute("UPDATE users SET password_hash = ?, password_changed_at = NOW(3) WHERE id = ?", [passwordHash, record2.user_id]);
   await conn.execute("UPDATE password_reset_tokens SET used_at = NOW(3) WHERE user_id = ? AND used_at IS NULL", [record2.user_id]);
   await conn.execute("UPDATE auth_sessions SET revoked_at = NOW() WHERE user_id = ? AND revoked_at IS NULL", [record2.user_id]);
   return true;
@@ -99622,6 +99606,54 @@ var developmentApiProxy = (req, res) => {
   req.pipe(remote);
 };
 
+// src/lib/admin-audit.ts
+init_mysql();
+init_logger();
+var WRITE_METHODS = /* @__PURE__ */ new Set(["POST", "PUT", "PATCH", "DELETE"]);
+var SECRET_KEY = /pass|secret|token|code|key|signature|otp|pin/i;
+var MAX_VALUE_CHARS = 120;
+var MAX_DETAILS_CHARS = 4e3;
+function redact(value, depth = 0) {
+  if (value === null || value === void 0) return value;
+  if (typeof value === "string") {
+    return value.length > MAX_VALUE_CHARS ? `${value.slice(0, 40)}\u2026[${value.length} caract\xE8res]` : value;
+  }
+  if (typeof value !== "object") return value;
+  if (depth >= 3) return "[\u2026]";
+  if (Array.isArray(value)) return value.slice(0, 20).map((item) => redact(item, depth + 1));
+  const out = {};
+  for (const [key2, inner] of Object.entries(value).slice(0, 40)) {
+    out[key2] = SECRET_KEY.test(key2) ? "[masqu\xE9]" : redact(inner, depth + 1);
+  }
+  return out;
+}
+function auditDetails(body) {
+  if (body === void 0 || body === null || typeof body === "object" && Object.keys(body).length === 0) return null;
+  const text = JSON.stringify(redact(body));
+  return text.length > MAX_DETAILS_CHARS ? `${text.slice(0, MAX_DETAILS_CHARS)}\u2026` : text;
+}
+function adminAuditLog(req, res, next) {
+  if (!WRITE_METHODS.has(req.method)) return next();
+  const details = auditDetails(req.body);
+  res.on("finish", () => {
+    const actor = req.userId ?? null;
+    const path7 = req.originalUrl.split("?")[0].slice(0, 255);
+    getMysqlPool().execute(
+      "INSERT INTO admin_audit_log (actor_user_id, method, path, status, ip, user_agent, details) VALUES (?, ?, ?, ?, ?, ?, ?)",
+      [
+        actor,
+        req.method,
+        path7,
+        res.statusCode,
+        (req.ip || "").slice(0, 64) || null,
+        String(req.get("user-agent") || "").slice(0, 255) || null,
+        details
+      ]
+    ).catch((err) => logger.error({ err, path: path7 }, "admin audit log write failed"));
+  });
+  next();
+}
+
 // src/app.ts
 var app = (0, import_express15.default)();
 app.set("trust proxy", ["loopback", "linklocal", "uniquelocal"]);
@@ -99742,6 +99774,7 @@ app.get("/api/health/mysql", requireServiceRole, async (_req, res) => {
     });
   }
 });
+app.use("/api/admin", adminAuditLog);
 app.use("/api", apiLimiter, routes_default);
 if (process.env["NODE_ENV"] === "production") {
   const scriptDir = path6.dirname(fileURLToPath(import.meta.url));
@@ -99796,6 +99829,53 @@ async function purgeSensitiveSettingRows() {
   } catch (err) {
     logger.error({ err }, "error during sensitive settings row purge");
   }
+}
+
+// src/lib/security-maintenance.ts
+init_mysql();
+init_logger();
+var INTERVAL_MS = 6 * 60 * 60 * 1e3;
+var BATCH = 5e3;
+var CLEANUPS = [
+  {
+    label: "auth_sessions",
+    sql: `DELETE FROM auth_sessions
+           WHERE expires_at < NOW() - INTERVAL 30 DAY
+              OR (revoked_at IS NOT NULL AND revoked_at < NOW() - INTERVAL 30 DAY)
+           LIMIT ${BATCH}`
+  },
+  {
+    label: "password_reset_tokens",
+    sql: `DELETE FROM password_reset_tokens WHERE expires_at < NOW(3) - INTERVAL 7 DAY LIMIT ${BATCH}`
+  },
+  {
+    label: "password_reset_throttles",
+    sql: `DELETE FROM password_reset_throttles WHERE next_allowed_at < NOW(3) - INTERVAL 1 DAY LIMIT ${BATCH}`
+  },
+  {
+    label: "admin_audit_log",
+    sql: `DELETE FROM admin_audit_log WHERE created_at < NOW(3) - INTERVAL 730 DAY LIMIT ${BATCH}`
+  }
+];
+async function runSecurityMaintenance() {
+  const removed = {};
+  for (const { label, sql } of CLEANUPS) {
+    try {
+      const [result] = await getMysqlPool().execute(sql);
+      removed[label] = result.affectedRows ?? 0;
+    } catch (err) {
+      logger.error({ err, table: label }, "security maintenance cleanup failed");
+    }
+  }
+  if (Object.values(removed).some((count) => count > 0)) logger.info({ removed }, "security maintenance cleanup");
+  return removed;
+}
+function startSecurityMaintenance() {
+  const run = () => {
+    void runSecurityMaintenance();
+  };
+  setTimeout(run, 6e4).unref();
+  setInterval(run, INTERVAL_MS).unref();
 }
 
 // src/lib/order-status-poller.ts
@@ -100329,6 +100409,7 @@ app_default.listen(port, async (err) => {
     return;
   }
   startSupportCleanup();
+  startSecurityMaintenance();
   startNotificationWorker();
   void purgeSensitiveSettingRows();
   await loadUsdRatesAtStartup();

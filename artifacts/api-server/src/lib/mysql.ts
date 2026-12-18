@@ -28,7 +28,16 @@ export function getMysqlPool(): Pool {
 
 /** Separate pool for SQL migration files, which contain several statements. */
 export function createMysqlMigrationPool(): Pool {
-  return mysql.createPool({ ...config(true), connectionLimit: 1 });
+  // Sécurité (audit 2026-12) : si MYSQL_MIGRATION_USER est défini, les
+  // migrations utilisent ce compte (droits de structure) et l'application
+  // garde un compte limité à la lecture et à l'écriture des données.
+  const base = config(true);
+  const user = process.env["MYSQL_MIGRATION_USER"]?.trim();
+  return mysql.createPool({
+    ...base,
+    connectionLimit: 1,
+    ...(user ? { user, password: process.env["MYSQL_MIGRATION_PASSWORD"] ?? "" } : {}),
+  });
 }
 
 export async function checkMysqlConnection(): Promise<void> {

@@ -49,22 +49,8 @@ let advertisementTableReady: Promise<void> | null = null;
 async function ensureAdvertisementTable(): Promise<void> {
   if (!advertisementTableReady) {
     advertisementTableReady = (async () => {
-      await getMysqlPool().query(
-        `CREATE TABLE IF NOT EXISTS dashboard_advertisement (
-          id TINYINT UNSIGNED NOT NULL DEFAULT 1,
-          active BOOLEAN NOT NULL DEFAULT FALSE,
-          title VARCHAR(255) NULL,
-          message_segments JSON NULL,
-          image_data LONGTEXT NULL,
-          contact_label VARCHAR(120) NULL,
-          contact_url VARCHAR(500) NULL,
-          updated_by CHAR(36) NULL,
-          created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
-          updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
-          PRIMARY KEY (id),
-          CONSTRAINT dashboard_advertisement_singleton CHECK (id = 1)
-        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
-      );
+      // La table est créée par la migration 004 : l'application n'exécute plus
+      // de CREATE TABLE, ce qui permet un utilisateur MySQL sans droits de structure.
       await getMysqlPool().query("INSERT IGNORE INTO dashboard_advertisement (id,active) VALUES (1,FALSE)");
     })().catch(err => {
       advertisementTableReady = null;
@@ -406,7 +392,7 @@ router.post("/admin/users/:userId/password", requireUser, requireAdmin, actionCo
   const c = await getMysqlPool().getConnection();
   try {
     await c.beginTransaction();
-    const [result] = await c.execute("UPDATE users SET password_hash=? WHERE id=?", [hash, id]);
+    const [result] = await c.execute("UPDATE users SET password_hash=?, password_changed_at=NOW(3) WHERE id=?", [hash, id]);
     if ((result as { affectedRows?: number }).affectedRows === 0) { await c.rollback(); return res.status(404).json({ error: "Utilisateur introuvable" }); }
     await c.execute("UPDATE auth_sessions SET revoked_at=NOW() WHERE user_id=? AND revoked_at IS NULL", [id]);
     await c.commit();

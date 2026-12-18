@@ -20318,7 +20318,13 @@ function config(multipleStatements = false) {
   return { host, port, database, user, password, waitForConnections: true, connectionLimit: 10, multipleStatements };
 }
 function createMysqlMigrationPool() {
-  return import_promise.default.createPool({ ...config(true), connectionLimit: 1 });
+  const base = config(true);
+  const user = process.env["MYSQL_MIGRATION_USER"]?.trim();
+  return import_promise.default.createPool({
+    ...base,
+    connectionLimit: 1,
+    ...user ? { user, password: process.env["MYSQL_MIGRATION_PASSWORD"] ?? "" } : {}
+  });
 }
 
 // src/scripts/migrate-mysql.ts

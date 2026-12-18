@@ -18,6 +18,7 @@ import { livePreviewProxyEnabled } from "./lib/development-api-proxy";
 import { logger } from "./lib/logger";
 import { startSupportCleanup } from "./lib/support";
 import { purgeSensitiveSettingRows } from "./lib/settings-cleanup";
+import { startSecurityMaintenance } from "./lib/security-maintenance";
 import { startOrderStatusPoller } from "./lib/order-status-poller";
 import { startMissedRefundScanner } from "./lib/missed-refund-scanner";
 import { startPendingPaymentScanner } from "./lib/pending-payment-scanner";
@@ -73,6 +74,7 @@ app.listen(port, async (err) => {
     return;
   }
   startSupportCleanup();
+  startSecurityMaintenance();
   startNotificationWorker();
   void purgeSensitiveSettingRows();
   // Load admin-configured USD→local pricing from the DB BEFORE warming the

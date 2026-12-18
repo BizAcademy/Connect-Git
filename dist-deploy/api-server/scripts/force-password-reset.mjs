@@ -11909,7 +11909,7 @@ var require_change_user = __commonJS({
       // ChangeUser.fromPacket = function(packet)
       // };
       serializeToBuffer(buffer) {
-        const isSet = (flag2) => this.flags & ClientConstants[flag2];
+        const isSet = (flag) => this.flags & ClientConstants[flag];
         const packet = new Packet(0, buffer, 0, buffer.length);
         packet.offset = 4;
         const encoding = CharsetToEncoding[this.charsetNumber];
@@ -12767,7 +12767,7 @@ var require_execute = __commonJS({
       }
       static fromPacket(packet, encoding) {
         const stmtId = packet.readInt32();
-        const flags = packet.readInt8();
+        const flags2 = packet.readInt8();
         const iterationCount = packet.readInt32();
         let i = packet.offset;
         while (i < packet.end - 1) {
@@ -12805,7 +12805,7 @@ var require_execute = __commonJS({
             values.push(null);
           }
         }
-        return { stmtId, flags, iterationCount, values };
+        return { stmtId, flags: flags2, iterationCount, values };
       }
       toPacket() {
         const useQueryAttributes = this.clientFlags & ClientConstants.CLIENT_QUERY_ATTRIBUTES;
@@ -13080,7 +13080,7 @@ var require_handshake_response = __commonJS({
         this.connectAttributes = handshake.connectAttributes;
       }
       serializeResponse(buffer) {
-        const isSet = (flag2) => this.clientFlags & ClientConstants[flag2];
+        const isSet = (flag) => this.clientFlags & ClientConstants[flag];
         const packet = new Packet(0, buffer, 0, buffer.length);
         packet.offset = 4;
         packet.writeInt32(this.clientFlags);
@@ -13145,8 +13145,8 @@ var require_handshake_response = __commonJS({
       static fromPacket(packet, serverFlags = 4294967295) {
         const args = {};
         args.clientFlags = packet.readInt32();
-        function isSet(flag2) {
-          return args.clientFlags & serverFlags & ClientConstants[flag2];
+        function isSet(flag) {
+          return args.clientFlags & serverFlags & ClientConstants[flag];
         }
         args.maxPacketSize = packet.readInt32();
         args.charsetNumber = packet.readInt8();
@@ -13523,9 +13523,9 @@ var require_resultset_header = __commonJS({
       constructor(packet, connection) {
         const bigNumberStrings = connection.config.bigNumberStrings;
         const encoding = connection.serverEncoding;
-        const flags = connection._handshakePacket.capabilityFlags;
-        const isSet = function(flag2) {
-          return flags & ClientConstants[flag2];
+        const flags2 = connection._handshakePacket.capabilityFlags;
+        const isSet = function(flag) {
+          return flags2 & ClientConstants[flag];
         };
         if (packet.buffer[packet.offset] !== 0) {
           this.fieldCount = packet.readLengthCodedNumber();
@@ -13627,8 +13627,8 @@ var require_ssl_request = __commonJS({
     var ClientConstants = require_client();
     var Packet = require_packet();
     var SSLRequest = class {
-      constructor(flags, charset, mariadbExtendedClientFlags) {
-        this.clientFlags = flags | ClientConstants.SSL;
+      constructor(flags2, charset, mariadbExtendedClientFlags) {
+        this.clientFlags = flags2 | ClientConstants.SSL;
         this.charset = charset;
         this.mariadbExtendedClientFlags = mariadbExtendedClientFlags || 0;
       }
@@ -14347,10 +14347,10 @@ var require_client_handshake = __commonJS({
     var {
       calculateToken: calculateSha2Token
     } = require_caching_sha2_password();
-    function flagNames(flags) {
+    function flagNames(flags2) {
       const res = [];
       for (const c in ClientConstants) {
-        if (flags & ClientConstants[c]) {
+        if (flags2 & ClientConstants[c]) {
           res.push(c.replace(/_/g, " ").toLowerCase());
         }
       }
@@ -14697,11 +14697,11 @@ var require_server_handshake = __commonJS({
             break;
           case CommandCode.STMT_EXECUTE:
             if (connection.listeners("stmt_execute").length) {
-              const { stmtId, flags, iterationCount, values } = Packets.Execute.fromPacket(packet, encoding);
+              const { stmtId, flags: flags2, iterationCount, values } = Packets.Execute.fromPacket(packet, encoding);
               connection.emit(
                 "stmt_execute",
                 stmtId,
-                flags,
+                flags2,
                 iterationCount,
                 values
               );
@@ -17524,7 +17524,7 @@ var require_connection_config = __commonJS({
         this.gracefulEnd = options.gracefulEnd || false;
       }
       static mergeFlags(default_flags, user_flags) {
-        let flags = 0, i;
+        let flags2 = 0, i;
         if (!Array.isArray(user_flags)) {
           user_flags = String(user_flags || "").toUpperCase().split(/\s*,+\s*/);
         }
@@ -17532,7 +17532,7 @@ var require_connection_config = __commonJS({
           if (user_flags.indexOf(`-${default_flags[i]}`) >= 0) {
             continue;
           }
-          flags |= ClientConstants[default_flags[i]] || 0;
+          flags2 |= ClientConstants[default_flags[i]] || 0;
         }
         for (i in user_flags) {
           if (user_flags[i][0] === "-") {
@@ -17541,9 +17541,9 @@ var require_connection_config = __commonJS({
           if (default_flags.indexOf(user_flags[i]) >= 0) {
             continue;
           }
-          flags |= ClientConstants[user_flags[i]] || 0;
+          flags2 |= ClientConstants[user_flags[i]] || 0;
         }
-        return flags;
+        return flags2;
       }
       static getDefaultFlags(options) {
         const defaultFlags = [
@@ -22004,12 +22004,13 @@ var bcryptjs_default = {
 
 // scripts/force-password-reset.mjs
 var import_promise = __toESM(require_promise(), 1);
-var [file, flag] = process.argv.slice(2);
-if (!file) {
-  console.error("Usage : node scripts/force-password-reset.mjs <fichier-identifiants> [--apply]");
+var [file, ...flags] = process.argv.slice(2);
+if (!file || flags.some((flag) => !["--apply", "--only-unchanged"].includes(flag))) {
+  console.error("Usage : node scripts/force-password-reset.mjs <fichier-identifiants> [--apply] [--only-unchanged]");
   process.exit(1);
 }
-var apply = flag === "--apply";
+var apply = flags.includes("--apply");
+var onlyUnchanged = flags.includes("--only-unchanged");
 var ids = [...new Set(fs.readFileSync(file, "utf8").split(/\s+/).filter(Boolean))];
 var invalid = ids.filter((id) => !/^[0-9a-f-]{36}$/i.test(id));
 if (invalid.length) {
@@ -22024,9 +22025,12 @@ var db = await import_promise.default.createConnection({
   database: process.env.MYSQL_DATABASE?.trim()
 });
 try {
-  const [rows] = await db.query("SELECT id FROM users WHERE id IN (?)", [ids]);
+  const [rows] = await db.query(
+    onlyUnchanged ? "SELECT id FROM users WHERE id IN (?) AND password_changed_at IS NULL" : "SELECT id FROM users WHERE id IN (?)",
+    [ids]
+  );
   const found = new Set(rows.map((row) => String(row.id)));
-  console.log(`${ids.length} identifiants lus, ${found.size} comptes trouv\xE9s dans la base.`);
+  console.log(`${ids.length} identifiants lus, ${found.size} comptes ${onlyUnchanged ? "sans changement de mot de passe" : "trouv\xE9s dans la base"}.`);
   if (!apply) {
     console.log("Simulation seulement. Ajoutez --apply pour r\xE9initialiser ces comptes.");
     process.exit(0);

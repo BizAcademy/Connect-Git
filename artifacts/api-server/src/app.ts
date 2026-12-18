@@ -13,6 +13,7 @@ import { logger } from "./lib/logger";
 import { getMysqlPool } from "./lib/mysql";
 import { developmentApiProxy, livePreviewProxyEnabled } from "./lib/development-api-proxy";
 import { requireServiceRole } from "./lib/auth";
+import { adminAuditLog } from "./lib/admin-audit";
 
 const app: Express = express();
 
@@ -188,6 +189,8 @@ app.get("/api/health/mysql", requireServiceRole, async (_req, res) => {
   }
 });
 
+// Sécurité (audit 2026-12) : chaque écriture sur /api/admin est journalisée en base.
+app.use("/api/admin", adminAuditLog);
 app.use("/api", apiLimiter, router);
 
 // ─── Frontend statique (production uniquement) ─────────────────────────────

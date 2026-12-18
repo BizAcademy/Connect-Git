@@ -116,3 +116,20 @@ test("les mots de passe évidents sont refusés, les autres acceptés", () => {
   assert.equal(policy.weakPasswordReason("Mangue-Verte-42!", "client@example.com"), null);
   assert.equal(policy.weakPasswordReason("another-password"), null);
 });
+
+const audit = await load("src/lib/admin-audit.ts", "admin-audit");
+
+test("le journal admin masque les secrets et raccourcit les gros contenus", () => {
+  const details = JSON.parse(audit.auditDetails({
+    balance: 2000,
+    password: "Secret-123",
+    nested: { api_key: "abc", label: "ok" },
+    image: "data:image/png;base64," + "A".repeat(5000),
+  }));
+  assert.equal(details.balance, 2000);
+  assert.equal(details.password, "[masqué]");
+  assert.equal(details.nested.api_key, "[masqué]");
+  assert.equal(details.nested.label, "ok");
+  assert.match(details.image, /\[5022 caractères\]$/);
+  assert.equal(audit.auditDetails({}), null);
+});
