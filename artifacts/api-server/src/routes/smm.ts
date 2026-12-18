@@ -121,7 +121,29 @@ async function compensateFailedPlacement(orderId: string): Promise<void> {
 
 router.get("/smm/providers", async (_req, res) => { try { const cfg = await loadProviderConfig(); res.json({ providers: cfg.filter(p => p.enabled && getProvider(p.provider_id)?.configured).map(p => ({ provider_id:p.provider_id, display_order:p.display_order, header_title:p.header_title, header_text:p.header_text })) }); } catch (err) { res.status(500).json({ error:(err as Error).message }); } });
 router.get("/smm/currency-rates", (_req, res) => { res.set("Cache-Control", "no-store"); res.json({ usd_rates:getUsdRates() }); });
+// Sécurité (audit 2026-12, OWASP API4) : un flux reste ouvert longtemps.
+// Sans plafond, quelqu'un pourrait en ouvrir des milliers et épuiser le
+// serveur. 5 flux par adresse IP et 2 000 au total suffisent largement.
+const STREAMS_PER_IP = 5, STREAMS_TOTAL = 2000;
+const openStreams = new Map<string, number>();
+let openStreamsTotal = 0;
 router.get("/smm/currency-rates/stream", (req, res) => {
+  const ip = req.ip || "unknown";
+  const mine = openStreams.get(ip) ?? 0;
+  if (mine >= STREAMS_PER_IP || openStreamsTotal >= STREAMS_TOTAL) {
+    res.status(429).json({ error: "Trop de connexions ouvertes" });
+    return;
+  }
+  openStreams.set(ip, mine + 1);
+  openStreamsTotal += 1;
+  let released = false;
+  const release = () => {
+    if (released) return;
+    released = true;
+    openStreamsTotal -= 1;
+    const left = (openStreams.get(ip) ?? 1) - 1;
+    if (left > 0) openStreams.set(ip, left); else openStreams.delete(ip);
+  };
   res.set({
     "Content-Type": "text/event-stream",
     "Cache-Control": "no-cache, no-transform",
@@ -138,6 +160,7 @@ router.get("/smm/currency-rates/stream", (req, res) => {
   req.on("close", () => {
     clearInterval(keepAlive);
     unsubscribe();
+    release();
   });
 });
 router.get("/smm/popular-services", async (req, res) => {
