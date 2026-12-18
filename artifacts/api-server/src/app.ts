@@ -82,7 +82,9 @@ app.use(helmet({
   // Sabito, partages) : on ne restreint pas leur intégration.
   crossOriginResourcePolicy: { policy: "cross-origin" },
   crossOriginEmbedderPolicy: false,
-  hsts: { maxAge: 31_536_000, includeSubDomains: true },
+  // HSTS sur le domaine principal seulement : un sous-domaine sans HTTPS
+  // (webmail, outils Plesk) resterait sinon inaccessible pendant un an.
+  hsts: { maxAge: 31_536_000, includeSubDomains: false },
   referrerPolicy: { policy: "strict-origin-when-cross-origin" },
 }));
 
