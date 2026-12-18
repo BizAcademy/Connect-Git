@@ -1,6 +1,6 @@
 import { Router, type IRouter, type Request } from "express";
 import { logger } from "../lib/logger";
-import { requireUser, type AuthedRequest } from "../lib/auth";
+import { requireUser, requireServiceRole, type AuthedRequest } from "../lib/auth";
 import {
   creditDeposit,
   markPaymentStatus,
@@ -30,6 +30,7 @@ import {
   getTokenDiagnostics,
 } from "../lib/afribapay";
 import { fetchOperatorLogos, operatorLogoPath } from "../lib/operator-logos";
+import { afribapayCreditAllowed } from "../lib/afribapay-verify";
 import { depositGateway } from "../lib/deposit-gateway";
 import { bizCountries } from "../lib/bizconnectpay";
 import { initiateBiz, bizError } from "./bizconnectpay";
@@ -39,7 +40,6 @@ import { usdToFcfaRate } from "../lib/smm-pricing";
 
 const router: IRouter = Router();
 
-const SERVICE_ROLE_KEY = process.env["API_SERVICE_ROLE_KEY"];
 
 // Public base URL of the API server, used to compute the webhook callback URL
 // sent to AfribaPay (notify_url). Falls back to the Replit dev domain if set.
@@ -382,7 +382,8 @@ router.get("/payments/status/:orderId", requireUser, async (req: AuthedRequest, 
     if (remote.transaction_id && !local.transaction_id) {
       await patchPayment(local.id, { transaction_id: remote.transaction_id }).catch(() => undefined);
     }
-    if (isSuccessStatus(remote.status)) {
+    // Sécurité (audit 2026-12, M4) : statut ET montant vérifiés avant crédit.
+    if (isSuccessStatus(remote.status) && await afribapayCreditAllowed(local, remote)) {
       const result = await creditDeposit(local.id);
       if (result.ok) {
         return res.json({
@@ -461,6 +462,11 @@ router.post("/payments/webhook", async (req: Request & { rawBody?: string }, res
       } catch { /* best effort */ }
     }
     if (isSuccessStatus(rawStatus)) {
+      // Sécurité (audit 2026-12, M4) : le webhook seul ne suffit pas, on relit
+      // le paiement chez AfribaPay et on compare le montant avant de créditer.
+      if (!(await afribapayCreditAllowed(local))) {
+        return res.status(200).json({ ok: false, error: "Vérification du dépôt requise" });
+      }
       const result = await creditDeposit(local.id);
       if (!result.ok) {
         logger.error({ paymentId: local.id, err: result.error }, "webhook: creditDeposit failed");
@@ -496,14 +502,6 @@ router.post("/payments/webhook", async (req: Request & { rawBody?: string }, res
 // Protected by API_SERVICE_ROLE_KEY header (server-to-server only).
 // ---------------------------------------------------------------------------
 
-function requireServiceRole(req: Request, res: any, next: any) {
-  const provided = req.headers["x-service-role-key"];
-  if (!SERVICE_ROLE_KEY || provided !== SERVICE_ROLE_KEY) {
-    return res.status(403).json({ error: "Forbidden" });
-  }
-  return next();
-}
-
 router.get("/admin/token-status", requireServiceRole, (_req, res) => {
   res.json({ ok: true, ...getTokenDiagnostics() });
 });
@@ -535,6 +533,10 @@ router.get("/payments/operator-logos/file/:filename", (req, res) => {
   const filePath = operatorLogoPath(String(req.params["filename"] || ""));
   if (!filePath) return res.status(404).end();
   res.set("Cache-Control", "public, max-age=3600");
+  // Sécurité (audit 2026-12, M3) : un ancien logo SVG ouvert directement ne
+  // peut exécuter aucun script ni charger de ressource.
+  res.set("Content-Security-Policy", "default-src 'none'; img-src 'self' data:; style-src 'unsafe-inline'; sandbox");
+  res.set("X-Content-Type-Options", "nosniff");
   return res.sendFile(filePath, (err) => {
     if (err && !res.headersSent) res.status(404).end();
   });

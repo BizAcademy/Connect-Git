@@ -25,6 +25,7 @@
     "drizzle-orm": "catalog:",
     "express": "^5",
     "express-rate-limit": "^8.5.2",
+    "helmet": "^8.3.1",
     "multer": "^2.1.1",
     "mysql2": "^3.24.3",
     "pdf-lib": "^1.17.1",

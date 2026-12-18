@@ -4,6 +4,7 @@ import { promises as fs } from "node:fs";
 import type { RowDataPacket } from "mysql2/promise";
 import { logger } from "./logger";
 import { getMysqlPool } from "./mysql";
+import { contentMatchesMime } from "./file-signature";
 
 export class SupportError extends Error { constructor(message: string, public readonly statusCode: number) { super(message); } }
 export interface SupportMessage { id: string; ts: string; sender: "user" | "admin"; sender_user_id: string; text: string; image_filename?: string; }
@@ -58,6 +59,8 @@ export async function saveImageDataUrl(userId: string, data: string): Promise<st
   if (!m) throw new SupportError("Format d'image invalide", 400);
   const buffer = Buffer.from(m[2]!, "base64"); if (!buffer.length || buffer.length > 5 * 1024 * 1024) throw new SupportError("Image trop volumineuse (max 5 MB)", 413);
   const ext = m[1]!.toLowerCase() === "jpeg" ? "jpg" : m[1]!.toLowerCase();
+  // Sécurité (audit 2026-12, F4) : le contenu doit correspondre au type annoncé.
+  if (!contentMatchesMime(buffer, `image/${ext === "jpg" ? "jpeg" : ext}`)) throw new SupportError("Format d'image invalide", 400);
   const name = `${userId.replace(/[^a-zA-Z0-9_-]/g, "")}-${crypto.randomBytes(8).toString("hex")}.${ext}`;
   await fs.mkdir(UPLOADS, { recursive: true }); await fs.writeFile(path.join(UPLOADS, name), buffer, { flag: "wx" }); return name;
 }

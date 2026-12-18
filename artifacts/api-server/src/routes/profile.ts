@@ -7,6 +7,7 @@ import { logger } from "../lib/logger";
 import { requireUser, type AuthedRequest } from "../lib/auth";
 import { getMysqlPool } from "../lib/mysql";
 import { COUNTRY_CURRENCY } from "../lib/currency";
+import { contentMatchesMime } from "../lib/file-signature";
 
 const router: IRouter = Router();
 const MAX_BYTES = 2 * 1024 * 1024;
@@ -79,6 +80,8 @@ router.post("/profile/avatar", requireUser, async (req: AuthedRequest, res) => {
   if (!ALLOWED.has(ext)) return res.status(400).json({ error: "Type non supporté" });
   const buffer = Buffer.from(match[2]!, "base64");
   if (!buffer.length || buffer.byteLength > MAX_BYTES) return res.status(413).json({ error: "Image trop volumineuse (max 2 MB)" });
+  // Sécurité (audit 2026-12, F4) : le contenu doit correspondre au type annoncé.
+  if (!contentMatchesMime(buffer, `image/${ext === "jpg" ? "jpeg" : ext}`)) return res.status(400).json({ error: "Format d'image invalide" });
   try {
     await fs.mkdir(AVATAR_DIR, { recursive: true });
     const userId = String(req.userId);
