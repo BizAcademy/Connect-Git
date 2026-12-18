@@ -30,6 +30,9 @@ export const developmentApiProxy: RequestHandler = (req, res) => {
   const headers = { ...req.headers };
   for (const name of hopByHop) delete headers[name];
   delete headers.host;
+  // The preview stands in for the production origin, whose API refuses
+  // writes coming from any other site (Origin check).
+  if (headers.origin) headers.origin = upstream.origin;
 
   const target = upstream;
   const remote = https.request({

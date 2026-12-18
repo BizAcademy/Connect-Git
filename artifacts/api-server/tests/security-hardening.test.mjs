@@ -10,7 +10,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 
 const root = fileURLToPath(new URL("..", import.meta.url));
 const dir = await mkdtemp(path.join(tmpdir(), "buzzbooster-security-"));
-after(() => rm(dir, { recursive: true, force: true }));
+after(() => rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }).catch(() => undefined));
 
 const mocks = {
   "./logger": "export const logger={info(){},warn(){},error(){globalThis.__errors=(globalThis.__errors||0)+1;}};",
@@ -104,4 +104,15 @@ test("les pages de diagnostic exigent la clé de service exacte", () => {
   } finally {
     delete process.env.API_SERVICE_ROLE_KEY;
   }
+});
+
+const policy = await load("src/lib/password-policy.ts", "password-policy");
+
+test("les mots de passe évidents sont refusés, les autres acceptés", () => {
+  for (const weak of ["12345678", "Azerty123", "motdepasse", "aaaaaaaa", "23456789"]) {
+    assert.ok(policy.weakPasswordReason(weak), `${weak} devrait être refusé`);
+  }
+  assert.ok(policy.weakPasswordReason("jeanpaul2026", "jeanpaul@example.com"), "contient l'adresse email");
+  assert.equal(policy.weakPasswordReason("Mangue-Verte-42!", "client@example.com"), null);
+  assert.equal(policy.weakPasswordReason("another-password"), null);
 });

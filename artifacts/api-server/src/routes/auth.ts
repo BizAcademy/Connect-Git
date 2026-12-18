@@ -9,6 +9,7 @@ import { normalizeCode } from "../lib/referrals";
 import { notificationsEnabled } from "../lib/notification-outbox";
 import { consumeResetCode, consumeResetToken, queuePasswordReset, reserveResetRequest } from "../lib/password-reset";
 import { ensureSignupVerification, queueSignupVerification, resendSignupVerification, verifySignupEmail } from "../lib/signup-verification";
+import { weakPasswordReason } from "../lib/password-policy";
 
 const router = Router();
 const COOKIE = "bb_session";
@@ -23,6 +24,23 @@ const authLimiter = rateLimit({
   legacyHeaders: false,
   message: { error: "Trop de tentatives. Réessayez plus tard." },
 });
+
+// Sécurité (audit 2026-12, OWASP A07) : en plus de la limite par adresse IP,
+// un même compte ne peut subir que 10 échecs de connexion par quart d'heure,
+// même si l'attaquant change d'adresse IP.
+const loginAccountLimiter = rateLimit({
+  windowMs: 15 * 60_000,
+  max: 10,
+  skipSuccessfulRequests: true,
+  keyGenerator: (req) => `login:${typeof req.body?.email === "string" ? req.body.email.trim().toLowerCase().slice(0, 254) : ""}`,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: { error: "Trop de tentatives sur ce compte. Réessayez dans 15 minutes." },
+});
+
+// Comparer avec un hash factice quand le compte n'existe pas : la réponse
+// prend le même temps, et ne révèle donc pas quelles adresses sont inscrites.
+const DUMMY_HASH = bcrypt.hashSync(crypto.randomBytes(16).toString("hex"), BCRYPT_COST);
 
 function tokenHash(token: string) {
   return crypto.createHash("sha256").update(token).digest("hex");
@@ -77,6 +95,8 @@ router.post("/auth/register", authLimiter, async (req: AuthedRequest, res) => {
   if (!emailPattern.test(email) || password.length < 8 || Buffer.byteLength(password, "utf8") > 72 || !username || username.length > 64 || country.length > 8 || (referralCodeRaw != null && !referralCode)) {
     return res.status(400).json({ error: "Informations d'inscription invalides" });
   }
+  const weakRegister = weakPasswordReason(password, email);
+  if (weakRegister) return res.status(400).json({ error: weakRegister });
   try {
     if (!notificationsEnabled()) {
       res.status(503).json({ error: "Inscription temporairement indisponible" });
@@ -242,6 +262,11 @@ router.post("/auth/reset-password", authLimiter, async (req: AuthedRequest, res)
     res.status(400).json({ error: "Code ou mot de passe invalide." });
     return;
   }
+  const weakReset = weakPasswordReason(password as string, legacyRequest ? undefined : email);
+  if (weakReset) {
+    res.status(400).json({ error: weakReset });
+    return;
+  }
   let connection: mysql.PoolConnection | undefined;
   try {
     connection = await getMysqlPool().getConnection();
@@ -272,7 +297,7 @@ router.post("/auth/reset-password", authLimiter, async (req: AuthedRequest, res)
   }
 });
 
-router.post("/auth/login", authLimiter, async (req: AuthedRequest, res) => {
+router.post("/auth/login", authLimiter, loginAccountLimiter, async (req: AuthedRequest, res) => {
   const email = typeof req.body?.email === "string" ? req.body.email.trim().toLowerCase() : "";
   const password = typeof req.body?.password === "string" ? req.body.password : "";
   const invalid = () => res.status(401).json({ error: "Email ou mot de passe incorrect" });
@@ -288,6 +313,7 @@ router.post("/auth/login", authLimiter, async (req: AuthedRequest, res) => {
        WHERE u.email = ? AND u.disabled_at IS NULL LIMIT 1 FOR UPDATE`, [email],
     );
     const user = rows[0];
+    if (!user) await bcrypt.compare(password, DUMMY_HASH);
     if (!user || !(await bcrypt.compare(password, user.password_hash))) {
       await connection.rollback();
       return invalid();
