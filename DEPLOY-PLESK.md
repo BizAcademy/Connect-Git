@@ -47,7 +47,7 @@ Le `diff` doit être vide et la vérification API doit répondre avec `{"status"
 
 | Paramètre | Valeur |
 |-----------|--------|
-| Document Root | `dist-deploy/api-server/public` |
+| Document Root | `dist-deploy/api-server/racine-vide` (dossier vide : tout passe par Node, qui ajoute les en-têtes de sécurité) |
 | Application Root | `dist-deploy/api-server` |
 | Startup file | `index.mjs` |
 | Node.js version | 20+ |
@@ -108,7 +108,7 @@ dist-deploy/
 - Vérifier les variables d'environnement manquantes dans les logs Plesk
 
 ### Page blanche après déploiement
-- Vérifier que le **Document Root** pointe vers `dist-deploy/api-server/public`
+- Vérifier que le **Document Root** pointe vers `dist-deploy/api-server/racine-vide`
 - Vérifier que `public/index.html` existe dans le repo GitHub
 
 ### Erreur 502 / Cannot connect

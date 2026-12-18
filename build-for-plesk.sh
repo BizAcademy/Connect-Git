@@ -41,6 +41,12 @@ mkdir -p dist-deploy/api-server
 # Vide le contenu précédent sauf le dossier public/ (géré séparément)
 find dist-deploy/api-server -mindepth 1 -maxdepth 1 ! -name 'public' -exec rm -rf {} +
 cp -r artifacts/api-server/dist/. dist-deploy/api-server/
+# Sécurité (audit 2026-12) : racine du document Plesk volontairement vide.
+# Apache/nginx ne trouvent aucun fichier à servir eux-mêmes : toutes les
+# requêtes passent par Node, qui ajoute les en-têtes de sécurité (helmet)
+# et sert le frontend depuis public/.
+mkdir -p dist-deploy/api-server/racine-vide
+: > dist-deploy/api-server/racine-vide/.gitkeep
 
 # Générer le package.json pour Plesk (point d'entrée Node.js)
 cat > dist-deploy/api-server/package.json << 'EOF'
