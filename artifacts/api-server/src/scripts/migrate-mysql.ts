@@ -1,7 +1,7 @@
 import fs from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { getMysqlPool } from "../lib/mysql";
+import { createMysqlMigrationPool } from "../lib/mysql";
 
 async function main() {
   const args = process.argv.slice(2);
@@ -13,7 +13,7 @@ async function main() {
   }
   const from = fromArg ? Number(fromArg.slice(7)) : null;
   const to = toArg ? Number(toArg.slice(5)) : null;
-  const pool = getMysqlPool();
+  const pool = createMysqlMigrationPool();
   try {
     await pool.query("SELECT 1");
     await pool.query(

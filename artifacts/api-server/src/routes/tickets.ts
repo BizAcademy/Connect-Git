@@ -17,6 +17,10 @@ import type { RowDataPacket } from "mysql2/promise";
 
 const router: IRouter = Router();
 
+// Sécurité (audit 2026-12, F2) : une erreur imprévue n'envoie jamais son
+// message technique au navigateur ; le détail reste dans les logs.
+const INTERNAL_ERROR = "Erreur interne. Réessayez plus tard.";
+
 interface CanonicalOrder {
   id: string;
   user_id: string;
@@ -145,7 +149,7 @@ router.post("/tickets", requireUser, async (req: AuthedRequest, res) => {
   } catch (err) {
     const status = err instanceof TicketError ? err.statusCode : 500;
     if (status === 500) logger.error({ err }, "ticket create error");
-    return res.status(status).json({ error: (err as Error).message });
+    return res.status(status).json({ error: status === 500 ? INTERNAL_ERROR : (err as Error).message });
   }
 });
 
@@ -153,7 +157,8 @@ router.get("/tickets/mine", requireUser, async (req: AuthedRequest, res) => {
   try {
     res.json({ tickets: await listUserTickets(req.userId!) });
   } catch (err) {
-    res.status(500).json({ error: (err as Error).message });
+    logger.error({ err }, "user tickets list error");
+    res.status(500).json({ error: INTERNAL_ERROR });
   }
 });
 
@@ -162,7 +167,7 @@ router.get("/admin/tickets", requireUser, requireAdmin, async (_req, res) => {
     res.json({ tickets: await listAllTickets() });
   } catch (err) {
     logger.error({ err }, "admin tickets list error");
-    res.status(500).json({ error: (err as Error).message });
+    res.status(500).json({ error: INTERNAL_ERROR });
   }
 });
 
@@ -202,7 +207,7 @@ router.post(
       return res.json({ ticket: updated });
     } catch (err) {
       logger.error({ err }, "ticket respond error");
-      return res.status(500).json({ error: (err as Error).message });
+      return res.status(500).json({ error: INTERNAL_ERROR });
     }
   },
 );
@@ -222,7 +227,8 @@ router.post(
       if (!updated) return res.status(404).json({ error: "Ticket introuvable" });
       return res.json({ ticket: updated });
     } catch (err) {
-      return res.status(500).json({ error: (err as Error).message });
+      logger.error({ err }, "ticket close error");
+      return res.status(500).json({ error: INTERNAL_ERROR });
     }
   },
 );

@@ -1,5 +1,6 @@
 import { Router, type IRouter } from "express";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID, timingSafeEqual } from "node:crypto";
+import rateLimit from "express-rate-limit";
 import path from "node:path";
 import { promises as fs } from "node:fs";
 import bcrypt from "bcryptjs";
@@ -18,6 +19,7 @@ import { reconcileBizPayment } from "../lib/bizconnectpay-deposits";
 import { deleteOperatorLogo, fetchOperatorLogos, uploadOperatorLogoFile } from "../lib/operator-logos";
 import { listCountries } from "../lib/afribapay";
 import multer from "multer";
+import { contentMatchesMime } from "../lib/file-signature";
 
 const router: IRouter = Router();
 const MAIN_ADMIN_EMAIL = (process.env["MAIN_ADMIN_EMAIL"] || "jude@gmail.com").toLowerCase();
@@ -143,6 +145,8 @@ router.post("/admin/advertisement/media", requireUser, requireAdmin, uploadAdver
     if (!req.file) return res.status(400).json({ error: "Sélectionnez une image ou une vidéo" });
     const extension = ADVERTISEMENT_MIME_EXTENSIONS[req.file.mimetype];
     if (!extension) return res.status(400).json({ error: "Format accepté : PNG, JPG, WebP, MP4, WebM ou MOV" });
+    // Sécurité (audit 2026-12, F4) : le contenu doit correspondre au type annoncé.
+    if (!contentMatchesMime(req.file.buffer, req.file.mimetype)) return res.status(400).json({ error: "Le fichier ne correspond pas à son format annoncé" });
     await fs.mkdir(ADVERTISEMENT_MEDIA_DIR, { recursive: true });
     const filename = `${randomUUID().replace(/-/g, "")}.${extension}`;
     await fs.writeFile(path.join(ADVERTISEMENT_MEDIA_DIR, filename), req.file.buffer, { flag: "wx" });
@@ -206,12 +210,36 @@ router.put("/admin/advertisement", requireUser, requireAdmin, async (req, res) =
   }
 });
 
+// Sécurité (audit 2026-12, E1) : le code de confirmation admin ne peut plus
+// être deviné à la chaîne. 10 erreurs par admin et par quart d'heure au
+// maximum ; les requêtes réussies ne comptent pas.
+const actionCodeLimiter = rateLimit({
+  windowMs: 15 * 60_000,
+  max: 10,
+  skipSuccessfulRequests: true,
+  keyGenerator: (req) => `admin-action:${(req as AuthedRequest).userId ?? "anonymous"}`,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: { error: "Trop d'essais du code de confirmation. Réessayez dans 15 minutes." },
+});
+
+function sameSecret(given: string, expected: string): boolean {
+  // Hacher les deux valeurs donne des tampons de même longueur : la
+  // comparaison en temps constant ne révèle ni le code ni sa longueur.
+  const a = createHash("sha256").update(given, "utf8").digest();
+  const b = createHash("sha256").update(expected, "utf8").digest();
+  return timingSafeEqual(a, b);
+}
+
 function actionCode(req: AuthedRequest, res: import("express").Response, next: import("express").NextFunction) {
   const expected = process.env["ADMIN_ACTION_CODE"];
   if (!expected) return res.status(503).json({ error: "Code de confirmation non configuré côté serveur (secret ADMIN_ACTION_CODE manquant)" });
   const given = String(req.headers["x-admin-action-code"] || "");
   if (!given) return res.status(428).json({ error: "Code de confirmation requis", code_required: true });
-  if (given !== expected) return res.status(403).json({ error: "Code de confirmation invalide", code_invalid: true });
+  if (!sameSecret(given, expected)) {
+    logger.warn({ actor: req.userId, path: req.path }, "admin action code rejected");
+    return res.status(403).json({ error: "Code de confirmation invalide", code_invalid: true });
+  }
   return next();
 }
 const validDate = (value: unknown) => value && !Number.isNaN(new Date(String(value)).getTime()) ? new Date(String(value)) : null;
@@ -324,7 +352,7 @@ router.get("/admin/users", requireUser, requireAdmin, async (req, res) => {
     let users = rows.map(r => ({ ...r, balance: Number(r.balance) / 100, affiliate_earnings: Number(r.affiliate_earnings) / 100, is_main_admin: String(r.email).toLowerCase() === MAIN_ADMIN_EMAIL })); if (!main) users = users.filter(x => !x.is_main_admin); res.json({ users, total_count: null, has_more: rows.length === limit, requester_is_main_admin: main });
   } catch (err) { logger.error({ err }, "admin users list"); res.status(500).json({ error: "Lecture des utilisateurs impossible" }); }
 });
-router.patch("/admin/users/:userId", requireUser, requireAdmin, actionCode, async (req, res) => {
+router.patch("/admin/users/:userId", requireUser, requireAdmin, actionCodeLimiter, actionCode, async (req, res) => {
   const authReq = req as AuthedRequest;
   const id = String(req.params.userId), b = req.body || {};
   if (!/^[0-9a-f-]{36}$/i.test(id)) return res.status(400).json({ error: "user_id invalide" });
@@ -364,7 +392,29 @@ router.patch("/admin/users/:userId", requireUser, requireAdmin, actionCode, asyn
     return res.status(500).json({ error: "Mise à jour du profil impossible" });
   } finally { c.release(); }
 });
-router.post("/admin/users/:userId/password", requireUser, requireAdmin, actionCode, async (req, res) => { const pass = String(req.body?.password || ""); if (pass.length < 8 || pass.length > 200) return res.status(400).json({ error: "Le mot de passe doit contenir entre 8 et 200 caractères" }); await getMysqlPool().execute("UPDATE users SET password_hash=? WHERE id=?", [await bcrypt.hash(pass, 12), req.params.userId]); return res.json({ ok: true, user_id: req.params.userId }); });
+// Sécurité (audit 2026-12, M5) : un mot de passe changé par l'admin ferme
+// toutes les sessions ouvertes du compte et laisse une trace dans les logs.
+router.post("/admin/users/:userId/password", requireUser, requireAdmin, actionCodeLimiter, actionCode, async (req, res) => {
+  const id = String(req.params.userId);
+  if (!/^[0-9a-f-]{36}$/i.test(id)) return res.status(400).json({ error: "user_id invalide" });
+  const pass = String(req.body?.password || "");
+  if (pass.length < 8 || pass.length > 200) return res.status(400).json({ error: "Le mot de passe doit contenir entre 8 et 200 caractères" });
+  const hash = await bcrypt.hash(pass, 12);
+  const c = await getMysqlPool().getConnection();
+  try {
+    await c.beginTransaction();
+    const [result] = await c.execute("UPDATE users SET password_hash=? WHERE id=?", [hash, id]);
+    if ((result as { affectedRows?: number }).affectedRows === 0) { await c.rollback(); return res.status(404).json({ error: "Utilisateur introuvable" }); }
+    await c.execute("UPDATE auth_sessions SET revoked_at=NOW() WHERE user_id=? AND revoked_at IS NULL", [id]);
+    await c.commit();
+  } catch (err) {
+    await c.rollback().catch(() => undefined);
+    logger.error({ err, target: id }, "admin password reset failed");
+    return res.status(500).json({ error: "Changement du mot de passe impossible" });
+  } finally { c.release(); }
+  logger.warn({ actor: (req as AuthedRequest).userId, target: id }, "admin password reset");
+  return res.json({ ok: true, user_id: id });
+});
 
 router.get("/admin/deposits", requireUser, requireAdmin, async (req, res) => { try { const q: any = req.query, limit = Math.min(Math.max(Number(q.limit) || 200, 1), 1000), clauses = ["1=1"], args: any[] = []; for (const key of ["status", "bonus_status"]) if (q[key] && q[key] !== "all") { clauses.push(`p.${key}=?`); args.push(q[key]); } if (q.min_amount) { clauses.push("p.amount_minor>=?"); args.push(Math.round(Number(q.min_amount) * 100)); } if (q.max_amount) { clauses.push("p.amount_minor<=?"); args.push(Math.round(Number(q.max_amount) * 100)); } if (q.search) { clauses.push("(p.provider_reference LIKE ? OR p.user_id LIKE ? OR pr.username LIKE ? OR pr.email LIKE ?)"); args.push(...Array(4).fill(`%${q.search}%`)); } const [rows] = await getMysqlPool().execute<RowDataPacket[]>(`SELECT p.id,p.user_id,p.amount_minor amount,p.status,p.method,p.provider_reference reference,p.created_at,p.bonus_amount_minor bonus_amount,p.bonus_status,p.bonus_credited_at,p.credited_at,p.country,p.currency,pr.username user_username,pr.email user_email FROM payments p LEFT JOIN profiles pr ON pr.user_id=p.user_id WHERE ${clauses.join(" AND ")} ORDER BY p.created_at DESC LIMIT ?`, [...args, limit]); const deposits: Array<RowDataPacket & { amount: number; bonus_amount: number; bonus_status: string }> = rows.map(r => ({ ...r, amount: Number(r.amount) / 100, bonus_amount: Number(r.bonus_amount) / 100, bonus_status: String(r.bonus_status) })); const localDeposits = deposits.filter(r=>r.currency!=="USD"); res.json({ deposits, counters: { total: deposits.length, total_amount_fcfa: localDeposits.reduce((a,r) => a+r.amount,0), total_amount_usd: deposits.filter(r=>r.currency==="USD").reduce((a,r)=>a+r.amount,0), bonus_pending: localDeposits.filter(r=>r.bonus_status==="pending").length, bonus_credited: localDeposits.filter(r=>r.bonus_status==="credited").length, bonus_credited_fcfa: localDeposits.filter(r=>r.bonus_status==="credited").reduce((a,r)=>a+r.bonus_amount,0), bonus_eligible: localDeposits.filter(r=>r.amount>=BONUS_THRESHOLD_FCFA).length }, bonus_rule: { threshold_fcfa: BONUS_THRESHOLD_FCFA, bonus_fcfa: BONUS_AMOUNT_FCFA } }); } catch (err) { logger.error({err},"deposits"); res.status(500).json({error:"Erreur interne"}); } });
 router.post("/admin/deposits/:id/status", requireUser, requireAdmin, async (req,res) => {
@@ -558,7 +608,10 @@ router.get("/admin/operator-logos", requireUser, requireAdmin, async (req, res) 
 router.post("/admin/operator-logos/:code/upload", requireUser, requireAdmin, uploadLogo.single("logo"), async (req, res) => {
   const code = String(req.params.code || "");
   const file = req.file;
-  if (!/^[a-zA-Z0-9_-]{1,80}$/.test(code) || !file || !["image/png", "image/jpeg", "image/svg+xml"].includes(file.mimetype)) return res.status(400).json({ error: "Image ou code opérateur invalide" });
+  // Sécurité (audit 2026-12, M3 et F4) : plus de SVG (il peut contenir du
+  // JavaScript), et le contenu doit vraiment être un PNG ou un JPEG.
+  if (!/^[a-zA-Z0-9_-]{1,80}$/.test(code) || !file || !["image/png", "image/jpeg"].includes(file.mimetype)
+    || !contentMatchesMime(file.buffer, file.mimetype)) return res.status(400).json({ error: "Image ou code opérateur invalide (PNG ou JPEG uniquement)" });
   try { return res.json({ logo_url: await uploadOperatorLogoFile(code, file.buffer, file.mimetype) }); }
   catch (err) { logger.error({ err, code }, "operator logo upload"); return res.status(500).json({ error: "Enregistrement du logo impossible" }); }
 });

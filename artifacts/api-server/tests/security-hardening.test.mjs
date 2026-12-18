@@ -1,0 +1,107 @@
+// Tests des corrections de l'audit de sécurité de décembre 2026.
+// Aucun accès réseau ni base de données : les dépendances sont simulées.
+import assert from "node:assert/strict";
+import { test, after } from "node:test";
+import { build } from "esbuild";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
+
+const root = fileURLToPath(new URL("..", import.meta.url));
+const dir = await mkdtemp(path.join(tmpdir(), "buzzbooster-security-"));
+after(() => rm(dir, { recursive: true, force: true }));
+
+const mocks = {
+  "./logger": "export const logger={info(){},warn(){},error(){globalThis.__errors=(globalThis.__errors||0)+1;}};",
+  "./mysql": "export const getMysqlPool=()=>{throw new Error('Live DB prohibited');};",
+  "./afribapay": `
+    export const isSuccessStatus=s=>String(s).toUpperCase()==='SUCCESS';
+    export const getPaymentStatus=async()=>{
+      if(globalThis.__remoteFails) throw new Error('provider down');
+      return globalThis.__remote;
+    };`,
+};
+
+async function load(entry, name) {
+  const outfile = path.join(dir, `${name}.mjs`);
+  await build({
+    entryPoints: [path.join(root, entry)], outfile, bundle: true, platform: "node", format: "esm", logLevel: "silent",
+    plugins: [{
+      name: "mocks",
+      setup(b) {
+        b.onResolve({ filter: /^\.\/(logger|mysql|afribapay)$/ }, args => ({ path: args.path, namespace: "mock" }));
+        b.onLoad({ filter: /.*/, namespace: "mock" }, args => ({ contents: mocks[args.path], loader: "js" }));
+      },
+    }],
+  });
+  return import(pathToFileURL(outfile).href);
+}
+
+const signature = await load("src/lib/file-signature.ts", "file-signature");
+const verify = await load("src/lib/afribapay-verify.ts", "afribapay-verify");
+const auth = await load("src/lib/auth.ts", "auth");
+
+const png = Buffer.from("89504e470d0a1a0a0000000d49484452", "hex");
+const jpeg = Buffer.concat([Buffer.from("ffd8ffe000104a464946", "hex"), Buffer.alloc(4)]);
+
+test("une image n'est acceptée que si son contenu correspond au type annoncé", () => {
+  assert.equal(signature.contentMatchesMime(png, "image/png"), true);
+  assert.equal(signature.contentMatchesMime(jpeg, "image/jpeg"), true);
+  assert.equal(signature.contentMatchesMime(png, "image/jpeg"), false);
+  const html = Buffer.from("<html><script>alert(1)</script></html>");
+  assert.equal(signature.contentMatchesMime(html, "image/png"), false);
+  const svg = Buffer.from('<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>');
+  assert.equal(signature.contentMatchesMime(svg, "image/svg+xml"), false);
+});
+
+const local = { id: "p1", amount: 5000, charge_amount: 5100, order_id: "BB-1" };
+
+test("AfribaPay : montant exact et statut réussi autorisent le crédit", async () => {
+  delete process.env.AFRIBAPAY_ENFORCE_AMOUNT;
+  globalThis.__remoteFails = false;
+  assert.equal(await verify.afribapayCreditAllowed(local, { status: "SUCCESS", amount: 5100 }), true);
+});
+
+test("AfribaPay en observation : un écart est journalisé sans bloquer", async () => {
+  delete process.env.AFRIBAPAY_ENFORCE_AMOUNT;
+  globalThis.__errors = 0;
+  assert.equal(await verify.afribapayCreditAllowed(local, { status: "SUCCESS", amount: 500 }), true);
+  assert.equal(globalThis.__errors, 1);
+});
+
+test("AfribaPay en blocage : montant différent, absent ou statut non réussi refusent le crédit", async () => {
+  process.env.AFRIBAPAY_ENFORCE_AMOUNT = "1";
+  try {
+    assert.equal(await verify.afribapayCreditAllowed(local, { status: "SUCCESS", amount: 500 }), false);
+    assert.equal(await verify.afribapayCreditAllowed(local, { status: "SUCCESS" }), false);
+    assert.equal(await verify.afribapayCreditAllowed(local, { status: "PENDING", amount: 5100 }), false);
+    globalThis.__remote = { status: "SUCCESS", amount: 5100 };
+    assert.equal(await verify.afribapayCreditAllowed(local), true, "relit le paiement quand le webhook seul est reçu");
+    globalThis.__remoteFails = true;
+    assert.equal(await verify.afribapayCreditAllowed(local), false, "AfribaPay injoignable : pas de crédit automatique");
+  } finally {
+    delete process.env.AFRIBAPAY_ENFORCE_AMOUNT;
+    globalThis.__remoteFails = false;
+  }
+});
+
+function run(middleware, headers) {
+  let status = 200, nextCalled = false;
+  const res = { status(code) { status = code; return this; }, json() { return this; } };
+  middleware({ headers }, res, () => { nextCalled = true; });
+  return { status, nextCalled };
+}
+
+test("les pages de diagnostic exigent la clé de service exacte", () => {
+  delete process.env.API_SERVICE_ROLE_KEY;
+  assert.deepEqual(run(auth.requireServiceRole, { "x-service-role-key": "anything" }), { status: 403, nextCalled: false });
+  process.env.API_SERVICE_ROLE_KEY = "cle-de-service-test";
+  try {
+    assert.deepEqual(run(auth.requireServiceRole, {}), { status: 403, nextCalled: false });
+    assert.deepEqual(run(auth.requireServiceRole, { "x-service-role-key": "mauvaise" }), { status: 403, nextCalled: false });
+    assert.deepEqual(run(auth.requireServiceRole, { "x-service-role-key": "cle-de-service-test" }), { status: 200, nextCalled: true });
+  } finally {
+    delete process.env.API_SERVICE_ROLE_KEY;
+  }
+});
