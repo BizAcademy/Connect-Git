@@ -158,6 +158,7 @@ globalThis.__bundlerPathsOverrides = {
     entryPoints: [
       path.resolve(artifactDir, "scripts/import-supabase-users.mjs"),
       path.resolve(artifactDir, "scripts/import-supabase-history.mjs"),
+      path.resolve(artifactDir, "scripts/force-password-reset.mjs"),
     ],
     platform: "node",
     bundle: true,

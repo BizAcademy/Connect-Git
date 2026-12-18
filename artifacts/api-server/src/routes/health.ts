@@ -1,6 +1,7 @@
 import { Router, type IRouter } from "express";
 import { HealthCheckResponse } from "@workspace/api-zod";
 import { getMysqlPool } from "../lib/mysql";
+import { requireServiceRole } from "../lib/auth";
 
 const router: IRouter = Router();
 
@@ -17,9 +18,9 @@ router.get("/healthz", async (_req, res) => {
 });
 
 // Diagnostic endpoint — shows config presence without exposing secret values.
-// Usage: GET /api/diag
-// In production: curl https://yourdomain.com/api/diag
-router.get("/diag", (_req, res) => {
+// Sécurité (audit 2026-12, F1) : réservé au serveur, plus public.
+// In production: curl -H "x-service-role-key: $API_SERVICE_ROLE_KEY" https://buzzbooster.site/api/diag
+router.get("/diag", requireServiceRole, (_req, res) => {
   const env = process.env;
   res.json({
     build_time: BUILD_TIME,

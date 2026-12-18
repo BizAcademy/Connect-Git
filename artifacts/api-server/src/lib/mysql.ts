@@ -2,7 +2,7 @@ import mysql, { type Pool, type PoolOptions } from "mysql2/promise";
 
 let pool: Pool | undefined;
 
-function config(): PoolOptions {
+function config(multipleStatements = false): PoolOptions {
   const host = process.env["MYSQL_HOST"]?.trim();
   const database = process.env["MYSQL_DATABASE"]?.trim();
   const user = process.env["MYSQL_USER"]?.trim();
@@ -15,12 +15,20 @@ function config(): PoolOptions {
   if (!Number.isInteger(port) || port < 1 || port > 65535) {
     throw new Error("MYSQL_PORT must be a valid TCP port");
   }
-  return { host, port, database, user, password, waitForConnections: true, connectionLimit: 10, multipleStatements: true };
+  // Sécurité (audit 2026-12, F3) : l'application n'envoie jamais plusieurs
+  // requêtes à la fois. Seules les migrations en ont besoin, via leur propre
+  // connexion (createMysqlMigrationPool).
+  return { host, port, database, user, password, waitForConnections: true, connectionLimit: 10, multipleStatements };
 }
 
 export function getMysqlPool(): Pool {
   pool ??= mysql.createPool(config());
   return pool;
+}
+
+/** Separate pool for SQL migration files, which contain several statements. */
+export function createMysqlMigrationPool(): Pool {
+  return mysql.createPool({ ...config(true), connectionLimit: 1 });
 }
 
 export async function checkMysqlConnection(): Promise<void> {

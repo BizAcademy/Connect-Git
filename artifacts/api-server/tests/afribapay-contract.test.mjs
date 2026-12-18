@@ -179,7 +179,8 @@ const mocks = {
     get(){}, post(path,...handlers){ if(path==='/payments/initiate') globalThis.__initiate=handlers.at(-1); }
   });`,
   "../lib/logger": "export const logger={info(){},warn(){},error(){}};",
-  "../lib/auth": "export const requireUser=(_req,_res,next)=>next();",
+  "../lib/auth": "export const requireUser=(_req,_res,next)=>next(); export const requireServiceRole=(_req,res)=>res.status(403).json({});",
+  "../lib/afribapay-verify": "export const afribapayCreditAllowed=async()=>true;",
   "../lib/operator-logos": "export const fetchOperatorLogos=async()=>({}); export const operatorLogoPath=()=>null;",
   "../lib/deposits": `
     export const creditDeposit=async()=>{throw Error('Unexpected credit during initiation');};
@@ -222,7 +223,7 @@ await build({
   plugins: [{
     name: "isolated-route",
     setup(b) {
-      b.onResolve({ filter: /^(express|\.\/bizconnectpay|\.\.\/lib\/(logger|auth|deposits|afribapay|operator-logos|deposit-gateway|bizconnectpay|bizconnectpay-deposits|currency|smm-pricing))$/ },
+      b.onResolve({ filter: /^(express|\.\/bizconnectpay|\.\.\/lib\/(logger|auth|deposits|afribapay|operator-logos|afribapay-verify|deposit-gateway|bizconnectpay|bizconnectpay-deposits|currency|smm-pricing))$/ },
         args => ({ path: args.path, namespace: "route-mock" }));
       b.onLoad({ filter: /.*/, namespace: "route-mock" },
         args => ({ contents: mocks[args.path], loader: "js" }));

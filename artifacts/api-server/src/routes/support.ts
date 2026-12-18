@@ -19,6 +19,10 @@ import path from "node:path";
 
 const router: IRouter = Router();
 
+// Sécurité (audit 2026-12, F2) : une erreur imprévue n'envoie jamais son
+// message technique au navigateur ; le détail reste dans les logs.
+const INTERNAL_ERROR = "Erreur interne. Réessayez plus tard.";
+
 // In-memory rate limiter for POST /support/messages
 // Allows at most RATE_LIMIT_MAX messages per user within RATE_LIMIT_WINDOW_MS
 const RATE_LIMIT_WINDOW_MS = 60 * 60 * 1000; // 1 hour
@@ -46,7 +50,7 @@ router.get("/support/messages", requireUser, async (req: AuthedRequest, res) => 
     res.json({ messages: msgs, ttl_days: 7 });
   } catch (err) {
     logger.error({ err }, "support read error");
-    res.status(500).json({ error: (err as Error).message });
+    res.status(500).json({ error: INTERNAL_ERROR });
   }
 });
 
@@ -56,7 +60,8 @@ router.get("/support/unread", requireUser, async (req: AuthedRequest, res) => {
     const count = await countUnreadForUser(req.userId!);
     res.json({ count });
   } catch (err) {
-    res.status(500).json({ error: (err as Error).message });
+    logger.error({ err }, "support unread error");
+    res.status(500).json({ error: INTERNAL_ERROR });
   }
 });
 
@@ -66,7 +71,8 @@ router.post("/support/mark-read", requireUser, async (req: AuthedRequest, res) =
     await markSeen(req.userId!, "user");
     res.json({ ok: true });
   } catch (err) {
-    res.status(500).json({ error: (err as Error).message });
+    logger.error({ err }, "support mark-read error");
+    res.status(500).json({ error: INTERNAL_ERROR });
   }
 });
 
@@ -95,7 +101,7 @@ router.post("/support/messages", requireUser, async (req: AuthedRequest, res) =>
   } catch (err) {
     logger.error({ err }, "support send error");
     const status = err instanceof SupportError ? err.statusCode : 500;
-    return res.status(status).json({ error: (err as Error).message });
+    return res.status(status).json({ error: status === 500 ? INTERNAL_ERROR : (err as Error).message });
   }
 });
 
@@ -138,7 +144,7 @@ router.get("/admin/support/threads", requireUser, requireAdmin, async (_req, res
     res.json({ threads: await listThreads() });
   } catch (err) {
     logger.error({ err }, "support threads error");
-    res.status(500).json({ error: (err as Error).message });
+    res.status(500).json({ error: INTERNAL_ERROR });
   }
 });
 
@@ -150,7 +156,8 @@ router.post("/admin/support/mark-read", requireUser, requireAdmin, async (req, r
     await markSeen(userId, "admin");
     return res.json({ ok: true });
   } catch (err) {
-    return res.status(500).json({ error: (err as Error).message });
+    logger.error({ err }, "support admin mark-read error");
+    return res.status(500).json({ error: INTERNAL_ERROR });
   }
 });
 
@@ -163,7 +170,7 @@ router.get("/admin/support/messages", requireUser, requireAdmin, async (req, res
     return res.json({ messages: msgs, ttl_days: 7 });
   } catch (err) {
     logger.error({ err }, "support admin read error");
-    return res.status(500).json({ error: (err as Error).message });
+    return res.status(500).json({ error: INTERNAL_ERROR });
   }
 });
 
@@ -190,7 +197,7 @@ router.post("/admin/support/reply", requireUser, requireAdmin, async (req: Authe
   } catch (err) {
     logger.error({ err }, "support reply error");
     const status = err instanceof SupportError ? err.statusCode : 500;
-    return res.status(status).json({ error: (err as Error).message });
+    return res.status(status).json({ error: status === 500 ? INTERNAL_ERROR : (err as Error).message });
   }
 });
 

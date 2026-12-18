@@ -31,6 +31,7 @@ import {
 import { getMysqlPool } from "./mysql";
 import type { ResultSetHeader, RowDataPacket } from "mysql2/promise";
 import { feeReconciliationRetryAfterSeconds } from "./afribapay-fees";
+import { afribapayCreditAllowed } from "./afribapay-verify";
 
 const SCAN_INTERVAL_MS    = 3 * 60_000;  // every 3 minutes
 const MIN_AGE_MS          = 2 * 60_000;  // skip payments younger than 2 min (still polling)
@@ -101,7 +102,8 @@ async function reconcileOne(p: PendingPayment): Promise<"credited" | "failed" | 
       logger.error({ paymentId: p.id, err: err?.message }, "pending-payment-scanner: failed to persist AfribaPAY fees");
     }
 
-    if (isSuccessStatus(remote.status)) {
+    // Sécurité (audit 2026-12, M4) : statut ET montant vérifiés avant crédit.
+    if (isSuccessStatus(remote.status) && await afribapayCreditAllowed(current, remote)) {
       const result = await creditDeposit(p.id);
       if (result.ok) {
         logger.info(

@@ -4260,7 +4260,7 @@ const AdminOperatorLogos = () => {
                     {/* Hidden file input */}
                     <input
                       type="file"
-                      accept="image/png,image/jpeg,image/jpg,image/svg+xml,image/webp,image/gif"
+                      accept="image/png,image/jpeg"
                       className="hidden"
                       ref={el => { fileInputRefs.current[op.code] = el; }}
                       onChange={(e) => handleFileChange(op.code, e.target.files?.[0] ?? null)}
@@ -4334,7 +4334,7 @@ const AdminOperatorLogos = () => {
 
       <div className="rounded-lg bg-blue-50 dark:bg-blue-900/20 border border-blue-200 p-3 text-xs text-blue-800 dark:text-blue-200 space-y-1">
         <p className="font-semibold">Formats acceptés</p>
-        <p>PNG, JPG, SVG ou WebP — taille maximale 3 Mo.
+        <p>PNG ou JPG — taille maximale 2 Mo.
           Recommandé : fond transparent, dimensions minimales 128×128 px.
           Cliquez directement sur la case du logo ou sur « Choisir une image » pour parcourir vos fichiers.</p>
       </div>
@@ -4465,7 +4465,7 @@ const AdminLandingLogos = () => {
                   <input
                     ref={(el) => { inputRefs.current[b.code] = el; }}
                     type="file"
-                    accept="image/png,image/jpeg,image/svg+xml,image/webp"
+                    accept="image/png,image/jpeg"
                     className="hidden"
                     onChange={(e) => onFile(b.code, e.target.files?.[0] ?? null)}
                   />

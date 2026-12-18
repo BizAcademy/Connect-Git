@@ -36,6 +36,21 @@ export async function requireUser(req: AuthedRequest, res: Response, next: NextF
   }
 }
 
+/**
+ * Server-to-server endpoints (diagnostics, token reset). The caller must send
+ * the API_SERVICE_ROLE_KEY secret in the x-service-role-key header. Without the
+ * secret configured, these endpoints stay closed.
+ */
+export function requireServiceRole(req: Request, res: Response, next: NextFunction) {
+  const expected = process.env["API_SERVICE_ROLE_KEY"];
+  const provided = req.headers["x-service-role-key"];
+  if (!expected || typeof provided !== "string") { res.status(403).json({ error: "Forbidden" }); return; }
+  const a = crypto.createHash("sha256").update(provided, "utf8").digest();
+  const b = crypto.createHash("sha256").update(expected, "utf8").digest();
+  if (!crypto.timingSafeEqual(a, b)) { res.status(403).json({ error: "Forbidden" }); return; }
+  next();
+}
+
 export async function requireAdmin(req: AuthedRequest, res: Response, next: NextFunction) {
   if (!req.userId) {
     res.status(401).json({ error: "Authentification requise" });

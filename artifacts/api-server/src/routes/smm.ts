@@ -40,6 +40,12 @@ async function profile(userId: string) {
   return rows[0] ?? null;
 }
 function currency(country: string | null, configured: string | null) { return configured || (country ? COUNTRY_TO_CURRENCY[country.toUpperCase()] : undefined) || "XOF"; }
+// Sécurité (audit 2026-12) : les frais facturés par AfribaPay au marchand sont
+// une donnée interne ; ils ne partent jamais vers le navigateur du client.
+function clientPaymentView(row: RowDataPacket) {
+  const { provider_fee_minor: _fee, provider_tax_minor: _tax, provider_fee_total_minor: _total, ...visible } = row;
+  return visible;
+}
 function orderView(row: RowDataPacket) {
   const externalOrderId = row.external_order_id ?? row.provider_order_id;
   return {
@@ -115,7 +121,29 @@ async function compensateFailedPlacement(orderId: string): Promise<void> {
 
 router.get("/smm/providers", async (_req, res) => { try { const cfg = await loadProviderConfig(); res.json({ providers: cfg.filter(p => p.enabled && getProvider(p.provider_id)?.configured).map(p => ({ provider_id:p.provider_id, display_order:p.display_order, header_title:p.header_title, header_text:p.header_text })) }); } catch (err) { res.status(500).json({ error:(err as Error).message }); } });
 router.get("/smm/currency-rates", (_req, res) => { res.set("Cache-Control", "no-store"); res.json({ usd_rates:getUsdRates() }); });
+// Sécurité (audit 2026-12, OWASP API4) : un flux reste ouvert longtemps.
+// Sans plafond, quelqu'un pourrait en ouvrir des milliers et épuiser le
+// serveur. 5 flux par adresse IP et 2 000 au total suffisent largement.
+const STREAMS_PER_IP = 5, STREAMS_TOTAL = 2000;
+const openStreams = new Map<string, number>();
+let openStreamsTotal = 0;
 router.get("/smm/currency-rates/stream", (req, res) => {
+  const ip = req.ip || "unknown";
+  const mine = openStreams.get(ip) ?? 0;
+  if (mine >= STREAMS_PER_IP || openStreamsTotal >= STREAMS_TOTAL) {
+    res.status(429).json({ error: "Trop de connexions ouvertes" });
+    return;
+  }
+  openStreams.set(ip, mine + 1);
+  openStreamsTotal += 1;
+  let released = false;
+  const release = () => {
+    if (released) return;
+    released = true;
+    openStreamsTotal -= 1;
+    const left = (openStreams.get(ip) ?? 1) - 1;
+    if (left > 0) openStreams.set(ip, left); else openStreams.delete(ip);
+  };
   res.set({
     "Content-Type": "text/event-stream",
     "Cache-Control": "no-cache, no-transform",
@@ -132,6 +160,7 @@ router.get("/smm/currency-rates/stream", (req, res) => {
   req.on("close", () => {
     clearInterval(keepAlive);
     unsubscribe();
+    release();
   });
 });
 router.get("/smm/popular-services", async (req, res) => {
@@ -225,7 +254,7 @@ router.get("/smm/dashboard-summary",requireUser,async(req:AuthedRequest,res)=>{
     return res.status(500).json({error:"Impossible de charger le tableau de bord"});
   }
 });
-router.get("/smm/user-payments",requireUser,async(req:AuthedRequest,res)=>{try{const [rows]=await getMysqlPool().execute<RowDataPacket[]>("SELECT *, amount_minor / 100 AS amount, fee_minor / 100 AS fee, bonus_amount_minor / 100 AS bonus_amount, charge_minor / 100 AS charge FROM payments WHERE user_id=? ORDER BY created_at DESC",[req.userId!]);res.json(rows);}catch(err){req.log.error({err},"user-payments failed");res.json([]);}});
+router.get("/smm/user-payments",requireUser,async(req:AuthedRequest,res)=>{try{const [rows]=await getMysqlPool().execute<RowDataPacket[]>("SELECT *, amount_minor / 100 AS amount, fee_minor / 100 AS fee, bonus_amount_minor / 100 AS bonus_amount, charge_minor / 100 AS charge FROM payments WHERE user_id=? ORDER BY created_at DESC",[req.userId!]);res.json(rows.map(clientPaymentView));}catch(err){req.log.error({err},"user-payments failed");res.json([]);}});
 router.get("/smm/quote",requireUser,async(req:AuthedRequest,res)=>{const provider=parseProviderId(req.query["provider"]), service=Number(req.query["service"]), quantity=Number(req.query["quantity"]);if(!Number.isInteger(service)||service<=0)return res.status(400).json({error:"service invalide"});if(!Number.isInteger(quantity)||quantity<1)return res.status(400).json({error:"quantity invalide"});try{const svc=(await getRawServices(provider)).find((s:any)=>Number(s.service)===service);if(!svc)return res.status(404).json({error:"service introuvable"});const ov=(await loadPricing(provider))[String(service)];if(ov?.hidden)return res.status(403).json({error:"Service non disponible"});const p=await profile(req.userId!);const custom=typeof ov?.price_fcfa === "number";const per=custom?ov!.price_fcfa:defaultPriceFcfaForCurrency(svc.rate,provider,currency(p?.country??null,p?.currency??null));const total=Math.ceil(quantity/1000*per);const cur=currency(p?.country??null,p?.currency??null);const unit:Record<string,number>={XAF:1,XOF:0.90,GMD:6.6667,CDF:0.1111,GNF:0.0625};return res.json({service,provider,quantity,price_per_1000_fcfa:per,total_fcfa:total,total_usd:Math.ceil(total/(usdToLocalRate(provider,cur)*(unit[cur]??1))*100)/100,price_is_custom:custom});}catch(err){return res.status(500).json({error:(err as Error).message});}});
 router.get("/smm/status",requireUser,async(req:AuthedRequest,res)=>{const external=String(req.query["order"]||""),provider=parseProviderId(req.query["provider"]);if(!external)return res.status(400).json({error:"order id required"});try{const [rows]=await getMysqlPool().execute<RowDataPacket[]>("SELECT user_id FROM orders WHERE provider=? AND (provider_order_id=? OR external_order_id=?) LIMIT 1",[provider,external,external]);if(!rows[0]||String(rows[0].user_id)!==req.userId)return res.status(403).json({error:"Commande introuvable ou accès refusé"});return res.json({...await callProvider(provider,"status",{order:external}),provider});}catch(err){return res.status(500).json({error:(err as Error).message});}});
 

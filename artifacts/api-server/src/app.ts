@@ -3,6 +3,7 @@ import cors from "cors";
 import cookieParser from "cookie-parser";
 import compression from "compression";
 import rateLimit from "express-rate-limit";
+import helmet from "helmet";
 import pinoHttp from "pino-http";
 import path from "node:path";
 import fs from "node:fs";
@@ -11,6 +12,7 @@ import router from "./routes";
 import { logger } from "./lib/logger";
 import { getMysqlPool } from "./lib/mysql";
 import { developmentApiProxy, livePreviewProxyEnabled } from "./lib/development-api-proxy";
+import { requireServiceRole } from "./lib/auth";
 
 const app: Express = express();
 
@@ -49,9 +51,72 @@ app.use(
 );
 // Explicit development-only switch: preview uses the live Plesk API, including
 // login cookies. Production always uses its own local routes and database.
+// Sécurité (audit 2026-12, M1) : en-têtes HTTP de protection.
+// La CSP est d'abord en mode « rapport seulement » (CSP_ENFORCE absent) : le
+// navigateur signale dans sa console ce qu'elle bloquerait, sans rien casser.
+// Quand la console est propre en production, mettre CSP_ENFORCE=1.
+const SABITO_ORIGIN = (() => {
+  try { return new URL(process.env["SABITO_URL"] || "https://sabito.bizconnectacademy.com").origin; }
+  catch { return "https://sabito.bizconnectacademy.com"; }
+})();
+app.use(helmet({
+  contentSecurityPolicy: {
+    reportOnly: process.env["CSP_ENFORCE"] !== "1",
+    useDefaults: false,
+    directives: {
+      defaultSrc: ["'self'"],
+      scriptSrc: ["'self'", SABITO_ORIGIN],
+      styleSrc: ["'self'", "'unsafe-inline'", "https://fonts.googleapis.com"],
+      fontSrc: ["'self'", "data:", "https://fonts.gstatic.com"],
+      imgSrc: ["'self'", "data:", "blob:", "https:"],
+      mediaSrc: ["'self'", "blob:"],
+      connectSrc: ["'self'", SABITO_ORIGIN],
+      frameSrc: ["'self'", SABITO_ORIGIN],
+      frameAncestors: ["'self'"],
+      objectSrc: ["'none'"],
+      baseUri: ["'self'"],
+      formAction: ["'self'"],
+    },
+  },
+  // Logos, avatars et médias publics peuvent être affichés ailleurs (widget
+  // Sabito, partages) : on ne restreint pas leur intégration.
+  crossOriginResourcePolicy: { policy: "cross-origin" },
+  crossOriginEmbedderPolicy: false,
+  // HSTS sur le domaine principal seulement : un sous-domaine sans HTTPS
+  // (webmail, outils Plesk) resterait sinon inaccessible pendant un an.
+  hsts: { maxAge: 31_536_000, includeSubDomains: false },
+  referrerPolicy: { policy: "strict-origin-when-cross-origin" },
+}));
+
 if (livePreviewProxyEnabled) app.use("/api", developmentApiProxy);
 app.use(compression());
-app.use(cors({ origin: true, credentials: true }));
+
+// Sécurité (audit 2026-12, M2) : seules les origines connues peuvent lire
+// les réponses de l'API avec les cookies du visiteur. Le panel est servi par
+// ce même serveur, donc ses requêtes ne dépendent pas de CORS.
+// CORS_ORIGINS : liste séparée par des virgules, pour ajouter un domaine.
+const allowedOrigins = new Set(
+  (process.env["CORS_ORIGINS"] || "https://buzzbooster.site,https://www.buzzbooster.site")
+    .split(",").map((origin) => origin.trim()).filter(Boolean),
+);
+if (process.env["REPLIT_DEV_DOMAIN"]) allowedOrigins.add(`https://${process.env["REPLIT_DEV_DOMAIN"]}`);
+app.use(cors({
+  origin: (origin, callback) => callback(null, !origin || allowedOrigins.has(origin)),
+  credentials: true,
+}));
+
+// Sécurité (audit 2026-12, OWASP A01 / CSRF) : une action qui modifie des
+// données (POST, PUT, PATCH, DELETE) venant d'un navigateur doit partir d'une
+// page de BUZZ BOOSTER. Les navigateurs envoient toujours l'en-tête Origin sur
+// ces requêtes ; les webhooks des prestataires n'en envoient pas et passent.
+const UNSAFE_METHODS = new Set(["POST", "PUT", "PATCH", "DELETE"]);
+app.use("/api", (req, res, next) => {
+  if (!UNSAFE_METHODS.has(req.method)) return next();
+  const origin = req.get("origin");
+  if (!origin || allowedOrigins.has(origin) || origin === `${req.protocol}://${req.get("host")}`) return next();
+  req.log.warn({ origin, path: req.originalUrl.split("?")[0] }, "cross-site write blocked");
+  return res.status(403).json({ error: "Origine non autorisée" });
+});
 
 // Rate limiting — 600 requêtes/minute par IP sur toutes les routes /api.
 // 100/min était trop serré : le panneau admin interroge plusieurs endpoints
@@ -85,12 +150,18 @@ function captureRawBody(req: Request, _res: unknown, buf: Buffer) {
   }
 }
 
-// Allow up to 8 MB JSON payloads to accommodate base64-encoded support images (≤5 MB raw)
-app.use(express.json({ limit: "8mb", verify: captureRawBody }));
-app.use(express.urlencoded({ extended: true, limit: "8mb" }));
+// Sécurité (audit 2026-12, OWASP API4) : 8 Mo seulement là où des images
+// arrivent en base64 (support, avatar, panneau admin). Partout ailleurs, 1 Mo
+// suffit et empêche d'épuiser la mémoire du serveur avec de gros envois.
+const LARGE_BODY_PATHS = [/^\/api\/admin\//, /^\/api\/support\/messages$/, /^\/api\/profile\/avatar$/];
+const largeJson = express.json({ limit: "8mb", verify: captureRawBody });
+const smallJson = express.json({ limit: "1mb", verify: captureRawBody });
+app.use((req, res, next) => (LARGE_BODY_PATHS.some((pattern) => pattern.test(req.path)) ? largeJson : smallJson)(req, res, next));
+app.use(express.urlencoded({ extended: true, limit: "1mb" }));
 app.use(cookieParser());
 
-app.get("/api/health/mysql", async (_req, res) => {
+// Sécurité (audit 2026-12, F1) : diagnostic réservé au serveur (clé de service).
+app.get("/api/health/mysql", requireServiceRole, async (_req, res) => {
   try {
     await getMysqlPool().query("SELECT 1");
     return res.json({ ok: true });
