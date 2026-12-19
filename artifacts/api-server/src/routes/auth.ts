@@ -12,6 +12,7 @@ import { ensureSignupVerification, queueSignupVerification, resendSignupVerifica
 import { weakPasswordReason } from "../lib/password-policy";
 import { consumeRecoveryCode, consumeTotpCode, loadTwoFactorState } from "../lib/admin-2fa";
 import { queueAdminLoginAlert } from "../lib/admin-watch";
+import { requireTurnstile, turnstileSiteKey } from "../lib/turnstile";
 
 const router = Router();
 const COOKIE = "bb_session";
@@ -87,7 +88,12 @@ function publicUser(row: Record<string, unknown>) {
   };
 }
 
-router.post("/auth/register", authLimiter, async (req: AuthedRequest, res) => {
+// Configuration publique de la page de connexion (clé Turnstile, ou null si désactivé).
+router.get("/auth/config", (_req, res) => {
+  res.set("Cache-Control", "no-store").json({ turnstile_site_key: turnstileSiteKey() });
+});
+
+router.post("/auth/register", authLimiter, requireTurnstile, async (req: AuthedRequest, res) => {
   const email = typeof req.body?.email === "string" ? req.body.email.trim().toLowerCase() : "";
   const password = typeof req.body?.password === "string" ? req.body.password : "";
   const username = typeof req.body?.username === "string" ? req.body.username.trim() : "";
@@ -214,7 +220,7 @@ router.post("/auth/resend-verification", authLimiter, async (req: AuthedRequest,
 const forgotResponse = { message: "Si un compte existe pour cet email, vous recevrez un code de réinitialisation." };
 const forgotUnavailable = { error: "Service de récupération temporairement indisponible" };
 
-router.post("/auth/forgot-password", async (req: AuthedRequest, res): Promise<void> => {
+router.post("/auth/forgot-password", requireTurnstile, async (req: AuthedRequest, res): Promise<void> => {
   const email = typeof req.body?.email === "string" ? req.body.email.trim().toLowerCase() : "";
   if (!emailPattern.test(email) || email.length > 254) {
     res.status(400).json({ error: "Adresse email invalide" });
@@ -299,7 +305,7 @@ router.post("/auth/reset-password", authLimiter, async (req: AuthedRequest, res)
   }
 });
 
-router.post("/auth/login", authLimiter, loginAccountLimiter, async (req: AuthedRequest, res) => {
+router.post("/auth/login", authLimiter, loginAccountLimiter, requireTurnstile, async (req: AuthedRequest, res) => {
   const email = typeof req.body?.email === "string" ? req.body.email.trim().toLowerCase() : "";
   const password = typeof req.body?.password === "string" ? req.body.password : "";
   const invalid = () => res.status(401).json({ error: "Email ou mot de passe incorrect" });

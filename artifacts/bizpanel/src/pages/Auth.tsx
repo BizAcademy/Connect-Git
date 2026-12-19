@@ -9,6 +9,7 @@ import signupHeroImg from "@assets/signup-person.webp";
 import { useSiteContent } from "@/hooks/useSiteContent";
 import { useAuth } from "@/hooks/useAuth";
 import { prefetchImage } from "@/lib/imagePreload";
+import { TurnstileWidget } from "@/components/TurnstileWidget";
 
 // Mise en cache anticipée (arrière-plan, priorité minimale) : les visuels sont
 // déjà dans le cache du navigateur quand l'utilisateur arrive sur la page.
@@ -79,6 +80,36 @@ const Auth = () => {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
+  // Cloudflare Turnstile : clé publique fournie par le serveur (null = désactivé).
+  const [turnstileSiteKey, setTurnstileSiteKey] = useState<string | null>(null);
+  const turnstileTokenRef = useRef("");
+  const [turnstileReset, setTurnstileReset] = useState(0);
+  useEffect(() => {
+    fetch("/api/auth/config", { cache: "no-store" })
+      .then(r => (r.ok ? r.json() : null))
+      .then(d => setTurnstileSiteKey(typeof d?.turnstile_site_key === "string" ? d.turnstile_site_key : null))
+      .catch(() => undefined);
+  }, []);
+  const onTurnstileToken = (token: string) => { turnstileTokenRef.current = token; };
+  /** Le jeton du moment (attente max. 8 s). Il ne sert qu'une fois : on en redemande aussitôt un autre. */
+  const takeTurnstileToken = async (): Promise<string | undefined> => {
+    if (!turnstileSiteKey) return undefined;
+    for (let i = 0; i < 80 && !turnstileTokenRef.current; i++) await new Promise(r => window.setTimeout(r, 100));
+    const token = turnstileTokenRef.current;
+    turnstileTokenRef.current = "";
+    setTurnstileReset(n => n + 1);
+    return token || undefined;
+  };
+  const TURNSTILE_MISSING = "Cochez la case « Je suis humain » avant de continuer.";
+  const turnstileBox = turnstileSiteKey
+    ? (
+      <div className="space-y-1.5">
+        <p className="text-sm font-medium text-gray-700">Vérification de sécurité</p>
+        <TurnstileWidget siteKey={turnstileSiteKey} onToken={onTurnstileToken} resetSignal={turnstileReset} />
+      </div>
+    )
+    : null;
+
   const [forgotEmail, setForgotEmail] = useState("");
   const [showForgot, setShowForgot] = useState(false);
   const [verifyEmail, setVerifyEmail] = useState("");
@@ -121,6 +152,8 @@ const Auth = () => {
     e.preventDefault();
     setLoading(true);
     try {
+      const turnstile_token = await takeTurnstileToken();
+      if (turnstileSiteKey && !turnstile_token) { toast.error(TURNSTILE_MISSING); return; }
       const response = await fetch("/api/auth/login", {
         method: "POST", credentials: "include", headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -129,6 +162,7 @@ const Auth = () => {
           ...(totpStep && totpCode.trim()
             ? (useRecoveryCode ? { recovery_code: totpCode.trim() } : { totp_code: totpCode.replace(/\s/g, "") })
             : {}),
+          turnstile_token,
         }),
       });
       const data = await response.json().catch(() => ({}));
@@ -187,9 +221,11 @@ const Auth = () => {
       }
     }
     try {
+      const turnstile_token = await takeTurnstileToken();
+      if (turnstileSiteKey && !turnstile_token) { toast.error(TURNSTILE_MISSING); return; }
       const response = await fetch("/api/auth/register", {
         method: "POST", credentials: "include", headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ email: signupEmail, password: signupPassword, username, country: signupCountry, referralCode: refCode || undefined }),
+        body: JSON.stringify({ email: signupEmail, password: signupPassword, username, country: signupCountry, referralCode: refCode || undefined, turnstile_token }),
       });
       const data = await response.json().catch(() => ({}));
       if (!response.ok) { toast.error(data.error || "Inscription impossible"); return; }
@@ -250,9 +286,11 @@ const Auth = () => {
       const password = verificationPassword;
       setVerificationPassword("");
       if (!password) throw new Error("No password available for automatic sign-in");
+      const turnstile_token = await takeTurnstileToken();
+      if (turnstileSiteKey && !turnstile_token) throw new Error("Turnstile token unavailable");
       const loginResponse = await fetch("/api/auth/login", {
         method: "POST", credentials: "include", headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ email: verifyEmail, password }),
+        body: JSON.stringify({ email: verifyEmail, password, turnstile_token }),
       });
       if (!loginResponse.ok) throw new Error("Automatic sign-in failed");
       const loginData = await loginResponse.json();
@@ -323,9 +361,11 @@ const Auth = () => {
     e.preventDefault();
     setLoading(true);
     try {
+      const turnstile_token = await takeTurnstileToken();
+      if (turnstileSiteKey && !turnstile_token) { toast.error(TURNSTILE_MISSING); return; }
       const response = await fetch("/api/auth/forgot-password", {
         method: "POST", credentials: "include", headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ email: forgotEmail }),
+        body: JSON.stringify({ email: forgotEmail, turnstile_token }),
       });
       const data = await response.json().catch(() => ({}));
       if (!response.ok) { toast.error(data.error || "Service temporairement indisponible"); return; }
@@ -359,6 +399,7 @@ const Auth = () => {
                 className="w-full pl-10 pr-4 py-3 rounded-xl border border-gray-200 bg-gray-50 focus:outline-none focus:ring-2 focus:ring-orange-400 text-sm"
               />
             </div>
+            {turnstileBox}
             <button
               type="submit"
               disabled={loading}
@@ -449,6 +490,7 @@ const Auth = () => {
               {verificationPhase === "error" && <><AlertCircle size={17} aria-hidden="true" /> {verificationError}</>}
               {verificationPhase === "idle" && "Le code sera vérifié automatiquement."}
             </div>
+            {turnstileBox}
             <button type="submit" data-testid="button-verify-email" disabled={verificationCode.length !== 6 || verificationPhase === "checking" || verificationPhase === "success" || (verificationPhase === "error" && !verificationRetryable)} className="email-verification__submit">
               {verificationPhase === "checking" ? "Vérification en cours…" : verificationPhase === "success" ? "Adresse confirmée" : verificationPhase === "error" && verificationRetryable ? "Réessayer la vérification" : "Confirmer mon adresse e-mail"}
             </button>
@@ -609,6 +651,7 @@ const Auth = () => {
                   </button>
                 </div>
 
+                {turnstileBox}
                 <button
                   type="submit"
                   disabled={loading}
@@ -864,6 +907,7 @@ const Auth = () => {
                 </span>
               </label>
 
+              {turnstileBox}
               <button
                 type="submit"
                 disabled={loading || !acceptPrivacy}

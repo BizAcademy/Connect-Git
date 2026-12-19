@@ -234,3 +234,22 @@ test("verrou Cloudflare : modes et confiance des proxys", () => {
   assert.ok(cf.trustProxySetting("enforce", {}).includes("104.16.0.0/13"));
   assert.deepEqual(cf.cloudflareRanges({ CLOUDFLARE_IP_RANGES: " 10.9.0.0/16 , 2001:db8::/32" }), ["10.9.0.0/16", "2001:db8::/32"]);
 });
+
+const turnstile = await load("src/lib/turnstile.ts", "turnstile");
+const env = { TURNSTILE_SITE_KEY: "0x4AAAAAAA-site", TURNSTILE_SECRET_KEY: "0x4AAAAAAA-secret" };
+const fakeFetch = (reply) => async (_url, init) => { globalThis.__lastBody = String(init.body); if (reply instanceof Error) throw reply; return { json: async () => reply }; };
+
+test("Turnstile : désactivé sans les deux clés, jeton exigé sinon", async () => {
+  assert.equal(turnstile.turnstileSiteKey({ TURNSTILE_SITE_KEY: "x" }), null, "clé secrète absente = désactivé");
+  assert.deepEqual(await turnstile.verifyTurnstile(undefined, "1.1.1.1", {}), { ok: true });
+  assert.deepEqual(await turnstile.verifyTurnstile("", "1.1.1.1", env, fakeFetch({ success: true })), { ok: false, reason: "missing" });
+});
+
+test("Turnstile : réponse de Cloudflare, nom de domaine et panne", async () => {
+  assert.deepEqual(await turnstile.verifyTurnstile("jeton", "41.202.1.1", env, fakeFetch({ success: true, hostname: "buzzbooster.site" })), { ok: true });
+  assert.match(globalThis.__lastBody, /remoteip=41\.202\.1\.1/);
+  assert.match(globalThis.__lastBody, /secret=0x4AAAAAAA-secret/);
+  assert.deepEqual(await turnstile.verifyTurnstile("jeton", undefined, env, fakeFetch({ success: false, "error-codes": ["invalid-input-response"] })), { ok: false, reason: "rejected" });
+  assert.deepEqual(await turnstile.verifyTurnstile("jeton", undefined, env, fakeFetch({ success: true, hostname: "site-pirate.test" })), { ok: false, reason: "hostname" });
+  assert.deepEqual(await turnstile.verifyTurnstile("jeton", undefined, env, fakeFetch(new Error("réseau"))), { ok: false, reason: "unavailable" });
+});

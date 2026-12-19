@@ -97039,7 +97039,7 @@ async function requireAdmin(req, res, next) {
 
 // src/routes/health.ts
 var router = (0, import_express.Router)();
-var BUILD_TIME = "2026-12-19T00:50:31.549Z";
+var BUILD_TIME = "2026-12-19T02:53:45.387Z";
 router.get("/healthz", async (_req, res) => {
   try {
     await getMysqlPool().query("SELECT 1");
@@ -103345,6 +103345,53 @@ async function queueAdminLoginAlert(conn, user, context) {
   if (extra && extra !== user.email.toLowerCase()) await enqueueDirectNotification(conn, extra, `admin-login-${id}-copy`, content);
 }
 
+// src/lib/turnstile.ts
+init_logger();
+var VERIFY_URL = "https://challenges.cloudflare.com/turnstile/v0/siteverify";
+var DEFAULT_HOSTNAMES = ["buzzbooster.site", "www.buzzbooster.site"];
+function turnstileSiteKey(env = process.env) {
+  const site = env["TURNSTILE_SITE_KEY"]?.trim();
+  const secret = env["TURNSTILE_SECRET_KEY"]?.trim();
+  return site && secret ? site : null;
+}
+function turnstileHostnames(env = process.env) {
+  const custom2 = env["TURNSTILE_HOSTNAMES"]?.split(",").map((host) => host.trim().toLowerCase()).filter(Boolean);
+  return custom2?.length ? custom2 : DEFAULT_HOSTNAMES;
+}
+async function verifyTurnstile(token2, remoteIp, env = process.env, fetcher = fetch) {
+  if (!turnstileSiteKey(env)) return { ok: true };
+  if (typeof token2 !== "string" || !token2 || token2.length > 2048) return { ok: false, reason: "missing" };
+  const body = new URLSearchParams({ secret: env["TURNSTILE_SECRET_KEY"].trim(), response: token2 });
+  if (remoteIp) body.set("remoteip", remoteIp);
+  try {
+    const response = await fetcher(VERIFY_URL, { method: "POST", body, signal: AbortSignal.timeout(8e3) });
+    const data = await response.json();
+    if (data.success !== true) {
+      logger.info({ errors: data["error-codes"] }, "turnstile token rejected");
+      return { ok: false, reason: "rejected" };
+    }
+    if (data.hostname && !turnstileHostnames(env).includes(data.hostname.toLowerCase())) {
+      logger.warn({ hostname: data.hostname }, "turnstile token issued for another hostname");
+      return { ok: false, reason: "hostname" };
+    }
+    return { ok: true };
+  } catch (err) {
+    logger.error({ err: err.name }, "turnstile verification unavailable");
+    return { ok: false, reason: "unavailable" };
+  }
+}
+function requireTurnstile(req, res, next) {
+  verifyTurnstile(req.body?.turnstile_token, req.ip).then((result) => {
+    if (req.body && typeof req.body === "object") delete req.body.turnstile_token;
+    if (result.ok) return next();
+    if (result.reason === "unavailable") {
+      res.status(503).json({ code: "TURNSTILE_UNAVAILABLE", error: "V\xE9rification anti-robot indisponible. R\xE9essayez dans un instant." });
+      return;
+    }
+    res.status(403).json({ code: "TURNSTILE_FAILED", error: "V\xE9rification anti-robot \xE9chou\xE9e. Cochez la case puis r\xE9essayez." });
+  }, next);
+}
+
 // src/routes/auth.ts
 var router11 = (0, import_express11.Router)();
 var COOKIE = "bb_session";
@@ -103408,7 +103455,10 @@ function publicUser(row) {
     isAdmin: Boolean(row["is_admin"])
   };
 }
-router11.post("/auth/register", authLimiter, async (req, res) => {
+router11.get("/auth/config", (_req, res) => {
+  res.set("Cache-Control", "no-store").json({ turnstile_site_key: turnstileSiteKey() });
+});
+router11.post("/auth/register", authLimiter, requireTurnstile, async (req, res) => {
   const email = typeof req.body?.email === "string" ? req.body.email.trim().toLowerCase() : "";
   const password = typeof req.body?.password === "string" ? req.body.password : "";
   const username = typeof req.body?.username === "string" ? req.body.username.trim() : "";
@@ -103533,7 +103583,7 @@ router11.post("/auth/resend-verification", authLimiter, async (req, res) => {
 });
 var forgotResponse = { message: "Si un compte existe pour cet email, vous recevrez un code de r\xE9initialisation." };
 var forgotUnavailable = { error: "Service de r\xE9cup\xE9ration temporairement indisponible" };
-router11.post("/auth/forgot-password", async (req, res) => {
+router11.post("/auth/forgot-password", requireTurnstile, async (req, res) => {
   const email = typeof req.body?.email === "string" ? req.body.email.trim().toLowerCase() : "";
   if (!emailPattern.test(email) || email.length > 254) {
     res.status(400).json({ error: "Adresse email invalide" });
@@ -103613,7 +103663,7 @@ router11.post("/auth/reset-password", authLimiter, async (req, res) => {
     connection?.release();
   }
 });
-router11.post("/auth/login", authLimiter, loginAccountLimiter, async (req, res) => {
+router11.post("/auth/login", authLimiter, loginAccountLimiter, requireTurnstile, async (req, res) => {
   const email = typeof req.body?.email === "string" ? req.body.email.trim().toLowerCase() : "";
   const password = typeof req.body?.password === "string" ? req.body.password : "";
   const invalid = () => res.status(401).json({ error: "Email ou mot de passe incorrect" });
@@ -104891,13 +104941,13 @@ app.use(helmet({
     useDefaults: false,
     directives: {
       defaultSrc: ["'self'"],
-      scriptSrc: ["'self'", SABITO_ORIGIN],
+      scriptSrc: ["'self'", SABITO_ORIGIN, "https://challenges.cloudflare.com"],
       styleSrc: ["'self'", "'unsafe-inline'", "https://fonts.googleapis.com"],
       fontSrc: ["'self'", "data:", "https://fonts.gstatic.com"],
       imgSrc: ["'self'", "data:", "blob:", "https:"],
       mediaSrc: ["'self'", "blob:"],
-      connectSrc: ["'self'", SABITO_ORIGIN],
-      frameSrc: ["'self'", SABITO_ORIGIN],
+      connectSrc: ["'self'", SABITO_ORIGIN, "https://challenges.cloudflare.com"],
+      frameSrc: ["'self'", SABITO_ORIGIN, "https://challenges.cloudflare.com"],
       frameAncestors: ["'self'"],
       objectSrc: ["'none'"],
       baseUri: ["'self'"],

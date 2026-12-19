@@ -134,6 +134,18 @@ Retour arrière : supprimer `CLOUDFLARE_ONLY` puis **Restart**.
 
 ---
 
+## Cloudflare Turnstile (case « Vérification de sécurité »)
+
+La case apparaît sur la connexion, l'inscription, « Mot de passe oublié » et l'écran de vérification d'email. Le serveur refuse ces formulaires sans jeton valide.
+
+1. Cloudflare → **Turnstile** → **Add widget** : nom `Buzz Booster`, noms d'hôte `buzzbooster.site` et `www.buzzbooster.site`, mode **Managed**.
+2. Copier la **Site Key** et la **Secret Key** dans les variables Node.js : `TURNSTILE_SITE_KEY` et `TURNSTILE_SECRET_KEY`, puis **Restart**.
+3. La case n'est active que si les deux clés sont présentes. Pour la couper : supprimer `TURNSTILE_SECRET_KEY`, puis **Restart**.
+
+`TURNSTILE_HOSTNAMES` (facultatif) : autres noms d'hôte acceptés, séparés par des virgules.
+
+---
+
 ## Structure des fichiers déployés
 
 ```
