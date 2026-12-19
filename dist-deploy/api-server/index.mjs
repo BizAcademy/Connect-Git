@@ -20149,7 +20149,7 @@ var require_ipaddr = __commonJS({
 var require_proxy_addr = __commonJS({
   "../../node_modules/.pnpm/proxy-addr@2.0.8/node_modules/proxy-addr/index.js"(exports, module) {
     "use strict";
-    module.exports = proxyaddr;
+    module.exports = proxyaddr2;
     module.exports.all = alladdrs;
     module.exports.compile = compile;
     var forwarded = require_forwarded();
@@ -20241,7 +20241,7 @@ var require_proxy_addr = __commonJS({
       var kind = ip.kind();
       return kind === "ipv4" ? ip.prefixLengthFromSubnetMask() : null;
     }
-    function proxyaddr(req, trust) {
+    function proxyaddr2(req, trust) {
       if (!req) {
         throw new TypeError("req argument is required");
       }
@@ -20328,7 +20328,7 @@ var require_utils3 = __commonJS({
     var contentType = require_content_type();
     var etag = require_etag();
     var mime = require_mime_types();
-    var proxyaddr = require_proxy_addr();
+    var proxyaddr2 = require_proxy_addr();
     var qs = require_lib2();
     var querystring = __require("node:querystring");
     var { Buffer: Buffer3 } = __require("node:buffer");
@@ -20423,7 +20423,7 @@ var require_utils3 = __commonJS({
           return v.trim();
         });
       }
-      return proxyaddr.compile(val || []);
+      return proxyaddr2.compile(val || []);
     };
     exports.setCharset = function setCharset(type, charset) {
       if (!type || !charset) {
@@ -22682,7 +22682,7 @@ var require_request = __commonJS({
     var fresh = require_fresh();
     var parseRange = require_range_parser();
     var parse = require_parseurl();
-    var proxyaddr = require_proxy_addr();
+    var proxyaddr2 = require_proxy_addr();
     var req = Object.create(http.IncomingMessage.prototype);
     module.exports = req;
     req.get = req.header = function header(name) {
@@ -22754,11 +22754,11 @@ var require_request = __commonJS({
     });
     defineGetter(req, "ip", function ip() {
       var trust = this.app.get("trust proxy fn");
-      return proxyaddr(this, trust);
+      return proxyaddr2(this, trust);
     });
     defineGetter(req, "ips", function ips() {
       var trust = this.app.get("trust proxy fn");
-      var addrs = proxyaddr.all(this, trust);
+      var addrs = proxyaddr2.all(this, trust);
       addrs.reverse().pop();
       return addrs;
     });
@@ -97039,7 +97039,7 @@ async function requireAdmin(req, res, next) {
 
 // src/routes/health.ts
 var router = (0, import_express.Router)();
-var BUILD_TIME = "2026-12-19T00:24:48.734Z";
+var BUILD_TIME = "2026-12-19T00:50:31.549Z";
 router.get("/healthz", async (_req, res) => {
   try {
     await getMysqlPool().query("SELECT 1");
@@ -104746,9 +104746,119 @@ function adminAuditLog(req, res, next) {
   next();
 }
 
+// src/lib/cloudflare-origin.ts
+var import_proxy_addr = __toESM(require_proxy_addr(), 1);
+init_logger();
+import { createHash as createHash4, timingSafeEqual as timingSafeEqual2 } from "node:crypto";
+var DEFAULT_CLOUDFLARE_RANGES = [
+  "173.245.48.0/20",
+  "103.21.244.0/22",
+  "103.22.200.0/22",
+  "103.31.4.0/22",
+  "141.101.64.0/18",
+  "108.162.192.0/18",
+  "190.93.240.0/20",
+  "188.114.96.0/20",
+  "197.234.240.0/22",
+  "198.41.128.0/17",
+  "162.158.0.0/15",
+  "104.16.0.0/13",
+  "104.24.0.0/14",
+  "172.64.0.0/13",
+  "131.0.72.0/22",
+  "2400:cb00::/32",
+  "2606:4700::/32",
+  "2803:f800::/32",
+  "2405:b500::/32",
+  "2405:8100::/32",
+  "2a06:98c0::/29",
+  "2c0f:f248::/32"
+];
+var ORIGIN_HEADER = "x-origin-auth";
+var LOCAL = ["loopback", "linklocal", "uniquelocal"];
+function cloudflareMode(env = process.env) {
+  const value = env["CLOUDFLARE_ONLY"]?.trim().toLowerCase();
+  if (value === "1" || value === "true") return "enforce";
+  if (value === "report") return "report";
+  return "off";
+}
+function cloudflareRanges(env = process.env) {
+  const custom2 = env["CLOUDFLARE_IP_RANGES"]?.split(",").map((range) => range.trim()).filter(Boolean);
+  return custom2?.length ? custom2 : DEFAULT_CLOUDFLARE_RANGES;
+}
+function trustProxySetting(mode, env = process.env) {
+  return mode === "off" ? LOCAL : [...LOCAL, ...cloudflareRanges(env)];
+}
+function sameSecret2(given, expected) {
+  const a = createHash4("sha256").update(given).digest();
+  const b = createHash4("sha256").update(expected).digest();
+  return timingSafeEqual2(a, b);
+}
+function makeOriginChecker(env = process.env) {
+  const isLocal = import_proxy_addr.default.compile(LOCAL);
+  const isCloudflare = import_proxy_addr.default.compile(cloudflareRanges(env));
+  const secret = env["CLOUDFLARE_ORIGIN_SECRET"]?.trim() ?? "";
+  return (req) => {
+    const chain = import_proxy_addr.default.all(req, isLocal);
+    const last = chain[chain.length - 1];
+    const edge = last && !isLocal(last, chain.length - 1) ? last : null;
+    const header = req.headers[ORIGIN_HEADER];
+    const given = Array.isArray(header) ? header[0] ?? "" : header ?? "";
+    const secretOk = secret.length >= 24 && given.length > 0 && sameSecret2(given, secret);
+    const viaCloudflare = edge !== null && isCloudflare(edge, 0);
+    return { edge, viaCloudflare, secretOk, allowed: edge === null || viaCloudflare && secretOk };
+  };
+}
+function cloudflareOriginLock(mode, env = process.env) {
+  const check = makeOriginChecker(env);
+  let lastReport = 0;
+  let suppressed = 0;
+  return (req, res, next) => {
+    if (mode === "off") return next();
+    const result = check(req);
+    delete req.headers[ORIGIN_HEADER];
+    if (result.allowed) return next();
+    const now = Date.now();
+    if (now - lastReport > 6e4) {
+      logger.warn({
+        edge: result.edge,
+        viaCloudflare: result.viaCloudflare,
+        secretOk: result.secretOk,
+        path: req.path,
+        suppressed,
+        mode
+      }, "request did not come through Cloudflare");
+      lastReport = now;
+      suppressed = 0;
+    } else {
+      suppressed++;
+    }
+    if (mode === "report") return next();
+    res.status(403).type("text/plain; charset=utf-8").send("Acc\xE8s direct refus\xE9. Utilisez https://buzzbooster.site");
+  };
+}
+function cloudflareCheckHandler(mode, env = process.env) {
+  const check = makeOriginChecker(env);
+  const secretConfigured = (env["CLOUDFLARE_ORIGIN_SECRET"]?.trim().length ?? 0) >= 24;
+  return (req, res) => {
+    const result = check(req);
+    res.set("Cache-Control", "no-store").json({
+      mode,
+      secret_configured: secretConfigured,
+      via_cloudflare: result.viaCloudflare,
+      secret_ok: result.secretOk,
+      allowed: result.allowed,
+      client_ip: req.ip
+    });
+  };
+}
+
 // src/app.ts
 var app = (0, import_express16.default)();
-app.set("trust proxy", ["loopback", "linklocal", "uniquelocal"]);
+var CLOUDFLARE_MODE = cloudflareMode();
+app.set("trust proxy", trustProxySetting(CLOUDFLARE_MODE));
+app.get("/api/cloudflare-check", cloudflareCheckHandler(CLOUDFLARE_MODE));
+app.use(cloudflareOriginLock(CLOUDFLARE_MODE));
 app.use(
   (0, import_pino_http.default)({
     logger,

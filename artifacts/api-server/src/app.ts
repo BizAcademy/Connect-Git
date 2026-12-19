@@ -14,6 +14,7 @@ import { getMysqlPool } from "./lib/mysql";
 import { developmentApiProxy, livePreviewProxyEnabled } from "./lib/development-api-proxy";
 import { requireServiceRole } from "./lib/auth";
 import { adminAuditLog } from "./lib/admin-audit";
+import { cloudflareCheckHandler, cloudflareMode, cloudflareOriginLock, trustProxySetting } from "./lib/cloudflare-origin";
 
 const app: Express = express();
 
@@ -29,7 +30,18 @@ const app: Express = express();
 // On fait donc confiance à tous les sauts en IP privée/loopback (les proxys
 // locaux de Plesk et de Replit), et l'IP client retenue est la première IP
 // publique de X-Forwarded-For — non falsifiable, car ajoutée par nginx.
-app.set("trust proxy", ["loopback", "linklocal", "uniquelocal"]);
+// Derrière Cloudflare (CLOUDFLARE_ONLY), on fait aussi confiance aux adresses
+// de Cloudflare : l'IP retenue est alors celle du vrai visiteur, que Cloudflare
+// transmet, et non celle de son serveur.
+const CLOUDFLARE_MODE = cloudflareMode();
+app.set("trust proxy", trustProxySetting(CLOUDFLARE_MODE));
+
+// Sécurité (audit 2026-12) : verrou d'origine. Avec CLOUDFLARE_ONLY=1, toute
+// requête qui n'est pas passée par Cloudflare est refusée, avant tout le reste
+// (site statique compris). /api/cloudflare-check aide à vérifier la
+// configuration avant d'activer le blocage.
+app.get("/api/cloudflare-check", cloudflareCheckHandler(CLOUDFLARE_MODE));
+app.use(cloudflareOriginLock(CLOUDFLARE_MODE));
 
 app.use(
   pinoHttp({

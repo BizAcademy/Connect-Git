@@ -113,6 +113,27 @@ Vérifier à tout moment : **Run script** → `run admin-list` (les admins, leur
 
 ---
 
+## Cloudflare : verrou d'origine
+
+L'hébergement mutualisé ne permet pas Cloudflare Tunnel (il faudrait installer `cloudflared` et fermer les ports 80/443). Le site passe donc par le proxy Cloudflare, et l'application refuse tout ce qui n'arrive pas de Cloudflare avec l'en-tête secret.
+
+| Variable | Valeur |
+| --- | --- |
+| `CLOUDFLARE_ORIGIN_SECRET` | au moins 24 caractères aléatoires, identique à la règle Cloudflare |
+| `CLOUDFLARE_ONLY` | `report` d'abord (journalise sans bloquer), puis `1` (bloque) |
+| `CLOUDFLARE_IP_RANGES` | facultatif : liste de CIDR séparés par des virgules si Cloudflare publie de nouvelles adresses |
+
+Ordre à respecter :
+1. Déployer, ajouter `CLOUDFLARE_ORIGIN_SECRET` et `CLOUDFLARE_ONLY=report`, **Restart** — avant de changer les serveurs DNS. Sans ce réglage, derrière Cloudflare, tous les visiteurs partageraient l'IP de Cloudflare dans les limites d'essais.
+2. Cloudflare : règle Transform « Modify Request Header » → *Set static* `X-Origin-Auth` = le secret, sur toutes les requêtes. SSL/TLS en **Full (strict)**. Bot Fight Mode **désactivé** (il bloquerait les webhooks de paiement).
+3. Passer les serveurs DNS du domaine chez Cloudflare. Les enregistrements A de `buzzbooster.site` et `www` en mode proxy (nuage orange) ; mail, MX et TXT (SPF, DKIM, Mailtrap) en DNS only.
+4. Ouvrir `https://buzzbooster.site/api/cloudflare-check` : `via_cloudflare`, `secret_ok` et `allowed` doivent valoir `true`.
+5. Après une journée de paiements normaux, `CLOUDFLARE_ONLY=1` puis **Restart**. Test depuis un PC : `curl -k --resolve buzzbooster.site:443:<IP du serveur> https://buzzbooster.site/api/healthz` doit répondre « Accès direct refusé ».
+
+Retour arrière : supprimer `CLOUDFLARE_ONLY` puis **Restart**.
+
+---
+
 ## Structure des fichiers déployés
 
 ```

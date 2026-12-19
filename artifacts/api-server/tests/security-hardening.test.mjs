@@ -205,3 +205,32 @@ test("surveillance admin : adresse d'alerte validée", () => {
   assert.equal(watch.alertEmailFromEnv({ SECURITY_ALERT_EMAIL: "pas-un-email" }), null);
   assert.equal(watch.alertEmailFromEnv({}), null);
 });
+
+const cf = await load("src/lib/cloudflare-origin.ts", "cloudflare-origin");
+const fakeReq = (xff, secret) => ({
+  socket: { remoteAddress: "127.0.0.1" }, connection: { remoteAddress: "127.0.0.1" },
+  headers: { ...(xff ? { "x-forwarded-for": xff } : {}), ...(secret ? { "x-origin-auth": secret } : {}) },
+});
+
+test("verrou Cloudflare : seules les requêtes venues de Cloudflare avec le secret passent", () => {
+  const secret = "un-secret-de-test-tres-long-0123456789";
+  const check = cf.makeOriginChecker({ CLOUDFLARE_ORIGIN_SECRET: secret });
+  // Visiteur 41.202.1.1 → Cloudflare 172.64.10.10 → nginx (ajoute l'adresse de Cloudflare)
+  assert.deepEqual(check(fakeReq("41.202.1.1, 172.64.10.10", secret)), { edge: "172.64.10.10", viaCloudflare: true, secretOk: true, allowed: true });
+  assert.equal(check(fakeReq("41.202.1.1, 172.64.10.10")).allowed, false, "sans le secret (Worker d'une autre zone)");
+  assert.equal(check(fakeReq("41.202.1.1, 172.64.10.10", "mauvais")).allowed, false);
+  assert.equal(check(fakeReq("41.202.1.1", secret)).allowed, false, "accès direct par l'IP du serveur, même avec le secret");
+  assert.equal(check(fakeReq("172.64.10.10, 41.202.1.1", secret)).allowed, false, "X-Forwarded-For falsifié par le client");
+  assert.equal(check(fakeReq("2606:4700::1", secret)).viaCloudflare, true, "IPv6 de Cloudflare");
+  assert.equal(check(fakeReq(null, null)).allowed, true, "requête interne au serveur");
+  assert.equal(cf.makeOriginChecker({ CLOUDFLARE_ORIGIN_SECRET: "court" })(fakeReq("1.1.1.1, 172.64.10.10", "court")).allowed, false, "secret trop court refusé");
+});
+
+test("verrou Cloudflare : modes et confiance des proxys", () => {
+  assert.equal(cf.cloudflareMode({}), "off");
+  assert.equal(cf.cloudflareMode({ CLOUDFLARE_ONLY: "report" }), "report");
+  assert.equal(cf.cloudflareMode({ CLOUDFLARE_ONLY: "1" }), "enforce");
+  assert.deepEqual(cf.trustProxySetting("off", {}), ["loopback", "linklocal", "uniquelocal"]);
+  assert.ok(cf.trustProxySetting("enforce", {}).includes("104.16.0.0/13"));
+  assert.deepEqual(cf.cloudflareRanges({ CLOUDFLARE_IP_RANGES: " 10.9.0.0/16 , 2001:db8::/32" }), ["10.9.0.0/16", "2001:db8::/32"]);
+});
