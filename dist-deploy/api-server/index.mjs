@@ -49718,7 +49718,7 @@ function securityHtml(input) {
          <p style="color:#aeb9d1;font-size:13px;margin:15px 0 0;">Ce code expire dans 10 minutes.</p>
        </div>` : input.action_url ? `<div style="margin:28px 0;"><a href="${escapeHtml(input.action_url)}" style="display:inline-block;padding:14px 25px;border-radius:10px;background:#246dff;color:#ffffff;text-decoration:none;font-weight:700;">${escapeHtml(input.action_label || "Continuer")}</a></div>
          <p style="color:#aeb9d1;font-size:12px;word-break:break-all;">Si le bouton ne fonctionne pas : <a href="${escapeHtml(input.action_url)}" style="color:#a9bdff;">${escapeHtml(input.action_url)}</a></p>` : "";
-  const warning = input.otp_code ? "Ne partagez jamais ce code. BUZZ BOOSTER ne vous demandera jamais votre code OTP." : "Si vous n'\xEAtes pas \xE0 l'origine de cette demande, ignorez cet e-mail.";
+  const warning = input.warning ?? (input.otp_code ? "Ne partagez jamais ce code. BUZZ BOOSTER ne vous demandera jamais votre code OTP." : "Si vous n'\xEAtes pas \xE0 l'origine de cette demande, ignorez cet e-mail.");
   return `<!doctype html><html lang="fr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"></head>
     <body style="margin:0;padding:24px 12px;background:#0e1018;font-family:Arial,Helvetica,sans-serif;color:#f3f6ff;">
       <div style="display:none;max-height:0;overflow:hidden;">${escapeHtml(input.preheader || input.title)}</div>
@@ -97039,7 +97039,7 @@ async function requireAdmin(req, res, next) {
 
 // src/routes/health.ts
 var router = (0, import_express.Router)();
-var BUILD_TIME = "2026-12-18T23:56:25.176Z";
+var BUILD_TIME = "2026-12-19T00:24:48.734Z";
 router.get("/healthz", async (_req, res) => {
   try {
     await getMysqlPool().query("SELECT 1");
@@ -103172,6 +103172,7 @@ import { randomUUID as randomUUID4 } from "node:crypto";
 var INTERVAL_MS = 5 * 60 * 1e3;
 var FIRST_RUN_DELAY_MS = 30 * 1e3;
 var LOCK_NAME = "buzzbooster_admin_watch";
+var ALERT_WARNING = "Alerte de s\xE9curit\xE9 : lisez-la jusqu'au bout. BUZZ BOOSTER ne vous demandera jamais votre mot de passe ni vos codes.";
 function diffAdmins(known, current) {
   const before = new Map(known.map((admin) => [admin.user_id, admin]));
   const now = new Map(current.map((admin) => [admin.user_id, admin]));
@@ -103262,6 +103263,7 @@ async function runAdminWatch() {
       title: "Surveillance des comptes admin activ\xE9e",
       message: `Le site surveille d\xE9sormais les comptes admin. Voici les ${current.length} compte(s) qui ont le r\xF4le admin aujourd'hui. Si un de ces comptes ne vous dit rien, retirez-lui le r\xF4le admin tout de suite.`,
       category: "security",
+      warning: ALERT_WARNING,
       details: { "Comptes admin": current.map((a) => a.email).join(", ") || "aucun", "V\xE9rifi\xE9 le": alertTime() },
       note: "Vous recevrez un email \xE0 chaque admin ajout\xE9 ou retir\xE9, \xE0 chaque email d'admin modifi\xE9 et \xE0 chaque double authentification d\xE9sactiv\xE9e."
     } : (() => {
@@ -103271,6 +103273,7 @@ async function runAdminWatch() {
         title: "Les comptes admin ont chang\xE9",
         message: `Changement d\xE9tect\xE9 : ${summary}. Si ce n'est pas vous, quelqu'un a acc\xE8s \xE0 votre base de donn\xE9es ou \xE0 votre h\xE9bergement.`,
         category: "security",
+        warning: ALERT_WARNING,
         details: lines,
         note: "Si ce n'est pas vous : retirez le r\xF4le admin en trop (table user_roles), changez les mots de passe de Plesk, de la base MySQL et de votre compte admin, puis lancez \xAB run admin-list \xBB dans Plesk pour v\xE9rifier."
       };
@@ -103326,6 +103329,7 @@ async function queueAdminLoginAlert(conn, user, context) {
     title: "Nouvelle connexion admin",
     message: "Une connexion au compte admin vient de r\xE9ussir. Si c'est vous, il n'y a rien \xE0 faire.",
     category: "security",
+    warning: ALERT_WARNING,
     details: {
       Compte: user.email,
       Date: alertTime(),

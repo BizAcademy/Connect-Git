@@ -18,6 +18,7 @@ import { enqueueDirectNotification, enqueueUserNotification, notificationsEnable
 const INTERVAL_MS = 5 * 60 * 1000;
 const FIRST_RUN_DELAY_MS = 30 * 1000;
 const LOCK_NAME = "buzzbooster_admin_watch";
+const ALERT_WARNING = "Alerte de sécurité : lisez-la jusqu'au bout. BUZZ BOOSTER ne vous demandera jamais votre mot de passe ni vos codes.";
 
 export interface WatchedAdmin { user_id: string; email: string; totp: boolean }
 export interface AdminChanges {
@@ -133,6 +134,7 @@ export async function runAdminWatch(): Promise<WatchOutcome> {
           title: "Surveillance des comptes admin activée",
           message: `Le site surveille désormais les comptes admin. Voici les ${current.length} compte(s) qui ont le rôle admin aujourd'hui. Si un de ces comptes ne vous dit rien, retirez-lui le rôle admin tout de suite.`,
           category: "security",
+          warning: ALERT_WARNING,
           details: { "Comptes admin": current.map((a) => a.email).join(", ") || "aucun", "Vérifié le": alertTime() },
           note: "Vous recevrez un email à chaque admin ajouté ou retiré, à chaque email d'admin modifié et à chaque double authentification désactivée.",
         }
@@ -143,6 +145,7 @@ export async function runAdminWatch(): Promise<WatchOutcome> {
             title: "Les comptes admin ont changé",
             message: `Changement détecté : ${summary}. Si ce n'est pas vous, quelqu'un a accès à votre base de données ou à votre hébergement.`,
             category: "security",
+            warning: ALERT_WARNING,
             details: lines,
             note: "Si ce n'est pas vous : retirez le rôle admin en trop (table user_roles), changez les mots de passe de Plesk, de la base MySQL et de votre compte admin, puis lancez « run admin-list » dans Plesk pour vérifier.",
           };
@@ -209,6 +212,7 @@ export async function queueAdminLoginAlert(
     title: "Nouvelle connexion admin",
     message: "Une connexion au compte admin vient de réussir. Si c'est vous, il n'y a rien à faire.",
     category: "security",
+    warning: ALERT_WARNING,
     details: {
       Compte: user.email,
       Date: alertTime(),

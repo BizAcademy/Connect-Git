@@ -53,9 +53,9 @@ function securityHtml(input: NotificationEmail): string {
       ? `<div style="margin:28px 0;"><a href="${escapeHtml(input.action_url)}" style="display:inline-block;padding:14px 25px;border-radius:10px;background:#246dff;color:#ffffff;text-decoration:none;font-weight:700;">${escapeHtml(input.action_label || "Continuer")}</a></div>
          <p style="color:#aeb9d1;font-size:12px;word-break:break-all;">Si le bouton ne fonctionne pas : <a href="${escapeHtml(input.action_url)}" style="color:#a9bdff;">${escapeHtml(input.action_url)}</a></p>`
       : "";
-  const warning = input.otp_code
+  const warning = input.warning ?? (input.otp_code
     ? "Ne partagez jamais ce code. BUZZ BOOSTER ne vous demandera jamais votre code OTP."
-    : "Si vous n'êtes pas à l'origine de cette demande, ignorez cet e-mail.";
+    : "Si vous n'êtes pas à l'origine de cette demande, ignorez cet e-mail.");
   return `<!doctype html><html lang="fr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"></head>
     <body style="margin:0;padding:24px 12px;background:#0e1018;font-family:Arial,Helvetica,sans-serif;color:#f3f6ff;">
       <div style="display:none;max-height:0;overflow:hidden;">${escapeHtml(input.preheader || input.title)}</div>

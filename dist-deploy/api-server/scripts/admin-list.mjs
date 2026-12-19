@@ -13908,7 +13908,7 @@ var require_sha256_password = __commonJS({
     var STATE_INITIAL = 0;
     var STATE_WAIT_SERVER_KEY = 1;
     var STATE_FINAL = -1;
-    function encrypt(password, scramble, key) {
+    function encrypt2(password, scramble, key) {
       const stage1 = xorRotating(Buffer.from(`${password}\0`, "utf8"), scramble);
       return crypto.publicEncrypt(
         {
@@ -13923,7 +13923,7 @@ var require_sha256_password = __commonJS({
       let scramble = null;
       const password = connection.config.password;
       const authWithKey = (serverKey) => {
-        const _password = encrypt(password, scramble, serverKey);
+        const _password = encrypt2(password, scramble, serverKey);
         state = STATE_FINAL;
         return _password;
       };
@@ -13985,7 +13985,7 @@ var require_caching_sha2_password = __commonJS({
       const stage3 = sha256(Buffer.concat([stage2, scramble]));
       return xor(stage1, stage3);
     }
-    function encrypt(password, scramble, key) {
+    function encrypt2(password, scramble, key) {
       const stage1 = xorRotating(Buffer.from(`${password}\0`, "utf8"), scramble);
       return crypto.publicEncrypt(
         {
@@ -14001,7 +14001,7 @@ var require_caching_sha2_password = __commonJS({
       let scramble = null;
       const password = connection.config.password;
       const authWithKey = (serverKey) => {
-        const _password = encrypt(password, scramble, serverKey);
+        const _password = encrypt2(password, scramble, serverKey);
         state = STATE_FINAL;
         return _password;
       };
@@ -20277,11 +20277,37 @@ var require_promise = __commonJS({
 
 // scripts/admin-list.mjs
 var import_promise = __toESM(require_promise(), 1);
+import { createCipheriv, createDecipheriv, createHash, randomBytes, randomUUID } from "node:crypto";
+var FLAGS = ["--journal", "--test-email"];
 var args = process.argv.slice(2);
-if (args.some((arg) => arg !== "--journal")) {
-  console.error("Usage : node scripts/admin-list.mjs [--journal]");
+if (args.some((arg) => !FLAGS.includes(arg))) {
+  console.error("Usage : node scripts/admin-list.mjs [--journal] [--test-email]");
   process.exit(1);
 }
+var mailToken = process.env.MAILTRAP_API_TOKEN?.trim();
+var mailKey = mailToken ? createHash("sha256").update("bizpanel-notification-outbox-v1\0").update(mailToken).digest() : null;
+var encrypt = (payload) => {
+  const iv = randomBytes(12);
+  const cipher = createCipheriv("aes-256-gcm", mailKey, iv);
+  const body = Buffer.concat([cipher.update(JSON.stringify(payload), "utf8"), cipher.final()]);
+  return [iv, cipher.getAuthTag(), body].map((part) => part.toString("base64")).join(".");
+};
+var recipientOf = (value) => {
+  try {
+    const [iv, tag, body] = String(value).split(".").map((part) => Buffer.from(part, "base64"));
+    const decipher = createDecipheriv("aes-256-gcm", mailKey, iv);
+    decipher.setAuthTag(tag);
+    return JSON.parse(Buffer.concat([decipher.update(body), decipher.final()]).toString("utf8")).recipient_email;
+  } catch {
+    return null;
+  }
+};
+var alertEmail = (() => {
+  const value = process.env.SECURITY_ALERT_EMAIL?.trim().toLowerCase();
+  return value && /^[^\s@]{1,64}@[^\s@]{1,255}$/.test(value) ? value : null;
+})();
+var typeOf = (key) => key.startsWith("admin-watch-") ? "surveillance" : key.startsWith("admin-login-") ? "connexion admin" : key.startsWith("admin-test-") ? "test" : "autre";
+var STATUS = { pending: "en attente", sending: "en cours d'envoi", sent: "accept\xE9 par Mailtrap", failed: "\xC9CHEC", expired: "expir\xE9" };
 var db = await import_promise.default.createConnection({
   host: process.env.MYSQL_HOST?.trim(),
   port: Number(process.env.MYSQL_PORT || 3306),
@@ -20331,6 +20357,70 @@ try {
       console.log(`  ${entry.created_at}  ${entry.status}  ${entry.method} ${entry.path}  par ${entry.auteur}  (${entry.ip ?? "IP inconnue"})`);
     }
   }
+  console.log("");
+  console.log("\xC9tat des alertes de s\xE9curit\xE9 :");
+  console.log(`  envoi d'emails (Mailtrap) : ${mailKey && process.env.MAILTRAP_FROM_EMAIL?.trim() ? "configur\xE9" : "NON CONFIGUR\xC9 : aucune alerte ne peut partir"}`);
+  console.log(`  copie des alertes (SECURITY_ALERT_EMAIL) : ${alertEmail ?? "non d\xE9finie"}`);
+  try {
+    const [[watch]] = await db.query(
+      "SELECT COUNT(*) AS n, MIN(first_seen_at) AS depuis, MAX(updated_at) AS maj FROM security_admin_watch"
+    );
+    console.log(Number(watch.n) ? `  surveillance des admins : active depuis ${watch.depuis} (${watch.n} admin(s) connus, derni\xE8re mise \xE0 jour ${watch.maj})` : "  surveillance des admins : PAS ENCORE PASS\xC9E. Le site doit tourner : faites Restart, ouvrez buzzbooster.site, attendez 1 minute et relancez ce script.");
+  } catch (err) {
+    if (err?.code !== "ER_NO_SUCH_TABLE") throw err;
+    console.log("  surveillance des admins : migration 018 absente (run migrate:mysql -- --from=018 --to=018)");
+  }
+  if (args.includes("--test-email")) {
+    if (!mailKey) {
+      console.log("  email de test : impossible, MAILTRAP_API_TOKEN est absent des variables de l'application.");
+    } else {
+      const recipients = new Set(rows.map((row) => String(row.email).toLowerCase()));
+      if (alertEmail) recipients.add(alertEmail);
+      const testId = randomUUID();
+      let index = 0;
+      for (const email of recipients) {
+        const payload = {
+          recipient_email: email,
+          subject: "BUZZ BOOSTER : test des alertes de s\xE9curit\xE9",
+          title: "Test des alertes de s\xE9curit\xE9",
+          message: "Cet email confirme que les alertes de s\xE9curit\xE9 du panneau admin arrivent dans cette bo\xEEte. Il n'y a rien \xE0 faire.",
+          category: "security",
+          warning: "Email de test lanc\xE9 depuis Plesk avec \xAB run admin-list -- --test-email \xBB.",
+          details: { "Envoy\xE9 le": (/* @__PURE__ */ new Date()).toISOString().replace("T", " ").slice(0, 19) + " UTC", "Destinataire": email }
+        };
+        await db.execute(
+          "INSERT INTO notification_outbox (event_key, payload_encrypted, expires_at) VALUES (?, ?, NULL)",
+          [`admin-test-${testId}-${index++}`, encrypt(payload)]
+        );
+      }
+      console.log(`  email de test : d\xE9pos\xE9 pour ${[...recipients].join(", ")}. Le site l'envoie dans les secondes qui suivent\u2026`);
+      for (let i = 0; i < 6; i++) {
+        await new Promise((resolve) => setTimeout(resolve, 5e3));
+        const [pending] = await db.query(
+          "SELECT COUNT(*) AS n FROM notification_outbox WHERE event_key LIKE ? AND status IN ('pending','sending')",
+          [`admin-test-${testId}-%`]
+        );
+        if (!Number(pending[0].n)) break;
+      }
+    }
+  }
+  const [recent] = await db.query(
+    `SELECT event_key, status, attempts, last_http_status, created_at, finished_at, payload_encrypted
+       FROM notification_outbox WHERE event_key LIKE 'admin-%' ORDER BY created_at DESC LIMIT 12`
+  );
+  console.log("");
+  console.log(recent.length ? "Derniers emails de s\xE9curit\xE9 :" : "Derniers emails de s\xE9curit\xE9 : aucun pour l'instant.");
+  for (const mail of recent) {
+    const to = mail.payload_encrypted && mailKey ? recipientOf(mail.payload_encrypted) : null;
+    const http = mail.last_http_status ? ` \xB7 r\xE9ponse Mailtrap ${mail.last_http_status}` : "";
+    console.log(`  ${mail.created_at}  ${typeOf(mail.event_key)}  \u2192  ${STATUS[mail.status] ?? mail.status}${http} \xB7 essais ${mail.attempts}${to ? ` \xB7 pour ${to}` : ""}`);
+  }
+  const [day] = await db.query(
+    "SELECT status, COUNT(*) AS n FROM notification_outbox WHERE created_at > NOW() - INTERVAL 1 DAY GROUP BY status"
+  );
+  console.log(`  tous les emails du site sur 24 h : ${day.map((d) => `${STATUS[d.status] ?? d.status} ${d.n}`).join(", ") || "aucun"}`);
+  console.log("");
+  console.log("\xAB accept\xE9 par Mailtrap \xBB = l'email est parti : s'il n'est pas dans la bo\xEEte de r\xE9ception, regardez les spams de l'adresse indiqu\xE9e.");
 } finally {
   await db.end();
 }

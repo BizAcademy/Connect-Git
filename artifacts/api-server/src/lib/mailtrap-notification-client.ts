@@ -27,6 +27,8 @@ export interface NotificationEmail {
   action_url?: string;
   action_label?: string;
   note?: string;
+  /** Remplace le bandeau « Sécurité » par défaut (alertes sans code ni lien). */
+  warning?: string;
   attachments?: NotificationAttachment[];
 }
 
