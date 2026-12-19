@@ -222,7 +222,8 @@ test("verrou Cloudflare : seules les requêtes venues de Cloudflare avec le secr
   assert.equal(check(fakeReq("41.202.1.1", secret)).allowed, false, "accès direct par l'IP du serveur, même avec le secret");
   assert.equal(check(fakeReq("172.64.10.10, 41.202.1.1", secret)).allowed, false, "X-Forwarded-For falsifié par le client");
   assert.equal(check(fakeReq("2606:4700::1", secret)).viaCloudflare, true, "IPv6 de Cloudflare");
-  assert.equal(check(fakeReq(null, null)).allowed, true, "requête interne au serveur");
+  assert.equal(check(fakeReq(null, null)).allowed, false, "requête sans adresse publique (voisin d'hébergement)");
+  assert.equal(cf.makeOriginChecker({ CLOUDFLARE_ORIGIN_SECRET: secret, CLOUDFLARE_ALLOW_INTERNAL: "1" })(fakeReq(null, null)).allowed, true, "autorisée seulement sur demande");
   assert.equal(cf.makeOriginChecker({ CLOUDFLARE_ORIGIN_SECRET: "court" })(fakeReq("1.1.1.1, 172.64.10.10", "court")).allowed, false, "secret trop court refusé");
 });
 

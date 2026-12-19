@@ -97039,7 +97039,7 @@ async function requireAdmin(req, res, next) {
 
 // src/routes/health.ts
 var router = (0, import_express.Router)();
-var BUILD_TIME = "2026-12-19T02:53:45.387Z";
+var BUILD_TIME = "2026-12-19T03:25:23.818Z";
 router.get("/healthz", async (_req, res) => {
   try {
     await getMysqlPool().query("SELECT 1");
@@ -97463,12 +97463,14 @@ async function compensateFailedPlacement(orderId) {
     logger.error({ err, orderId }, "order placement compensation deferred to refund scanner");
   }
 }
+var PUBLIC_SMM_ERROR = "Service temporairement indisponible. R\xE9essayez dans un instant.";
 router2.get("/smm/providers", async (_req, res) => {
   try {
     const cfg = await loadProviderConfig();
     res.json({ providers: cfg.filter((p) => p.enabled && getProvider(p.provider_id)?.configured).map((p) => ({ provider_id: p.provider_id, display_order: p.display_order, header_title: p.header_title, header_text: p.header_text })) });
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    logger.error({ err }, "smm providers failed");
+    res.status(500).json({ error: PUBLIC_SMM_ERROR });
   }
 });
 router2.get("/smm/currency-rates", (_req, res) => {
@@ -97542,7 +97544,8 @@ router2.get("/smm/services", async (req, res) => {
     if (req.headers["if-none-match"] === data.etag) return res.sendStatus(304);
     return res.json({ services: data.services, provider });
   } catch (err) {
-    return res.status(500).json({ error: err.message });
+    logger.error({ err }, "smm services failed");
+    return res.status(500).json({ error: PUBLIC_SMM_ERROR });
   }
 });
 router2.get("/smm/balance", requireUser, requireAdmin, async (req, res) => {
@@ -97687,7 +97690,8 @@ router2.get("/smm/quote", requireUser, async (req, res) => {
     const unit = { XAF: 1, XOF: 0.9, GMD: 6.6667, CDF: 0.1111, GNF: 0.0625 };
     return res.json({ service, provider, quantity, price_per_1000_fcfa: per, total_fcfa: total, total_usd: Math.ceil(total / (usdToLocalRate(provider, cur) * (unit[cur] ?? 1)) * 100) / 100, price_is_custom: custom2 });
   } catch (err) {
-    return res.status(500).json({ error: err.message });
+    logger.error({ err }, "smm quote failed");
+    return res.status(500).json({ error: PUBLIC_SMM_ERROR });
   }
 });
 router2.get("/smm/status", requireUser, async (req, res) => {
@@ -97698,7 +97702,8 @@ router2.get("/smm/status", requireUser, async (req, res) => {
     if (!rows[0] || String(rows[0].user_id) !== req.userId) return res.status(403).json({ error: "Commande introuvable ou acc\xE8s refus\xE9" });
     return res.json({ ...await callProvider(provider, "status", { order: external }), provider });
   } catch (err) {
-    return res.status(500).json({ error: err.message });
+    logger.error({ err }, "smm status failed");
+    return res.status(500).json({ error: PUBLIC_SMM_ERROR });
   }
 });
 async function syncOrderInternal(opts) {
@@ -104848,6 +104853,7 @@ function makeOriginChecker(env = process.env) {
   const isLocal = import_proxy_addr.default.compile(LOCAL);
   const isCloudflare = import_proxy_addr.default.compile(cloudflareRanges(env));
   const secret = env["CLOUDFLARE_ORIGIN_SECRET"]?.trim() ?? "";
+  const allowInternal = env["CLOUDFLARE_ALLOW_INTERNAL"] === "1";
   return (req) => {
     const chain = import_proxy_addr.default.all(req, isLocal);
     const last = chain[chain.length - 1];
@@ -104856,7 +104862,8 @@ function makeOriginChecker(env = process.env) {
     const given = Array.isArray(header) ? header[0] ?? "" : header ?? "";
     const secretOk = secret.length >= 24 && given.length > 0 && sameSecret2(given, secret);
     const viaCloudflare = edge !== null && isCloudflare(edge, 0);
-    return { edge, viaCloudflare, secretOk, allowed: edge === null || viaCloudflare && secretOk };
+    const internalOk = edge === null && allowInternal;
+    return { edge, viaCloudflare, secretOk, allowed: internalOk || viaCloudflare && secretOk };
   };
 }
 function cloudflareOriginLock(mode, env = process.env) {

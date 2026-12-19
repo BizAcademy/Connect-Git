@@ -121,6 +121,7 @@ L'hébergement mutualisé ne permet pas Cloudflare Tunnel (il faudrait installer
 | --- | --- |
 | `CLOUDFLARE_ORIGIN_SECRET` | au moins 24 caractères aléatoires, identique à la règle Cloudflare |
 | `CLOUDFLARE_ONLY` | `report` d'abord (journalise sans bloquer), puis `1` (bloque) |
+| `CLOUDFLARE_ALLOW_INTERNAL` | facultatif : `1` accepte les requêtes sans adresse publique (venues du serveur lui-même). Refusées par défaut, car sur un hébergement mutualisé ce peut être un autre client du serveur |
 | `CLOUDFLARE_IP_RANGES` | facultatif : liste de CIDR séparés par des virgules si Cloudflare publie de nouvelles adresses |
 
 Ordre à respecter :

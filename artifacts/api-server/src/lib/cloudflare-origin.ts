@@ -69,6 +69,7 @@ export function makeOriginChecker(env: NodeJS.ProcessEnv = process.env) {
   const isLocal = proxyaddr.compile(LOCAL);
   const isCloudflare = proxyaddr.compile(cloudflareRanges(env));
   const secret = env["CLOUDFLARE_ORIGIN_SECRET"]?.trim() ?? "";
+  const allowInternal = env["CLOUDFLARE_ALLOW_INTERNAL"] === "1";
   return (req: Request): OriginCheck => {
     // Adresses de la plus proche à la plus lointaine : le socket, puis
     // X-Forwarded-For lu de droite à gauche, jusqu'à la première adresse non
@@ -80,7 +81,11 @@ export function makeOriginChecker(env: NodeJS.ProcessEnv = process.env) {
     const given = Array.isArray(header) ? header[0] ?? "" : header ?? "";
     const secretOk = secret.length >= 24 && given.length > 0 && sameSecret(given, secret);
     const viaCloudflare = edge !== null && isCloudflare(edge, 0);
-    return { edge, viaCloudflare, secretOk, allowed: edge === null || (viaCloudflare && secretOk) };
+    // Une requête sans adresse publique ne vient pas d'Internet via nginx : sur un
+    // hébergement mutualisé, ce peut être un autre client du même serveur. Refusée
+    // sauf si CLOUDFLARE_ALLOW_INTERNAL=1.
+    const internalOk = edge === null && allowInternal;
+    return { edge, viaCloudflare, secretOk, allowed: internalOk || (viaCloudflare && secretOk) };
   };
 }
 
