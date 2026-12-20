@@ -3,6 +3,7 @@ import { enqueueUserNotification, notificationsEnabled } from "./notification-ou
 import { createDepositInvoiceAttachment } from "./deposit-invoice";
 import type { RowDataPacket } from "mysql2/promise";
 import { getMysqlPool } from "./mysql";
+import { logger } from "./logger";
 
 type Intent = {
   id: string; status: string; merchantReference?: string;
@@ -211,4 +212,89 @@ export async function reconcileCryptoPayment(paymentId: string) {
     await conn.execute("UPDATE payments SET status=? WHERE id=?", [status, paymentId]);
     await conn.commit(); return status;
   } catch (err) { await conn.rollback(); throw err; } finally { conn.release(); }
+}
+
+export interface ManualCryptoCreditResult {
+  ok: boolean; alreadyCredited?: boolean; amountUsd?: number; newBalanceUsd?: number | null;
+  error?: string; status?: number;
+}
+
+/**
+ * Sécurité (fonctionnalité 2026-12) : crédit USD d'un dépôt crypto décidé à la
+ * main par un administrateur, sans attendre la confirmation du service de
+ * paiement (cas d'un dépôt que l'admin a vérifié lui-même). Mêmes garanties que
+ * le crédit automatique : verrou de ligne, crédit une seule fois (credited_at +
+ * clé unique de wallet_transactions), journal du solde avec l'admin qui a agi,
+ * et la contrainte « solde jamais négatif » reste respect\u00e9e (on ajoute).
+ * Cette route est prot\u00e9g\u00e9e par le code d'action admin c\u00f4t\u00e9 route.
+ */
+export async function creditCryptoDepositManually(paymentId: string, actorUserId: string): Promise<ManualCryptoCreditResult> {
+  const conn = await getMysqlPool().getConnection();
+  try {
+    await conn.beginTransaction();
+    const [locked] = await conn.execute<RowDataPacket[]>("SELECT * FROM payments WHERE id=? FOR UPDATE", [paymentId]);
+    const row = locked[0];
+    if (!row) { await conn.rollback(); return { ok: false, error: "Paiement introuvable", status: 404 }; }
+    if (row.provider !== "izipay") { await conn.rollback(); return { ok: false, error: "Ce dépôt n'est pas un dépôt crypto", status: 400 }; }
+    if (row.credited_at) { await conn.commit(); return { ok: true, alreadyCredited: true, amountUsd: 0, newBalanceUsd: null }; }
+    const amountMinor = Number(row.amount_minor);
+    if (!Number.isFinite(amountMinor) || amountMinor <= 0) { await conn.rollback(); return { ok: false, error: "Montant de dépôt invalide", status: 400 }; }
+    const [profiles] = await conn.execute<RowDataPacket[]>("SELECT balance_usd_minor,username FROM profiles WHERE user_id=? FOR UPDATE", [row.user_id]);
+    if (!profiles[0]) { await conn.rollback(); return { ok: false, error: "Profil introuvable", status: 404 }; }
+    const before = Number(profiles[0].balance_usd_minor); const after = before + amountMinor;
+    const [ins] = await conn.execute(
+      "INSERT IGNORE INTO wallet_transactions (id,user_id,amount_minor,balance_after_minor,currency,type,reference_type,reference_id) VALUES (?,?,?,?, 'USD','deposit','payment',?)",
+      [crypto.randomUUID(), row.user_id, amountMinor, after, paymentId],
+    );
+    if ((ins as { affectedRows?: number }).affectedRows === 0) { await conn.commit(); return { ok: true, alreadyCredited: true, amountUsd: 0, newBalanceUsd: null }; }
+    await conn.execute("UPDATE profiles SET balance_usd_minor=? WHERE user_id=?", [after, row.user_id]);
+    await conn.execute(
+      "INSERT INTO balance_audit_log (user_id,previous_balance_minor,new_balance_minor,reason,actor_user_id) VALUES (?,?,?,'crypto_usd_deposit_manual',?)",
+      [row.user_id, before, after, actorUserId],
+    );
+    await conn.execute(
+      "UPDATE payments SET status='completed',credited_at=NOW(),completed_at=NOW(),balance_before_minor=?,balance_after_minor=? WHERE id=?",
+      [before, after, paymentId],
+    );
+    if (notificationsEnabled()) {
+      const [accounts] = await conn.execute<RowDataPacket[]>("SELECT email FROM users WHERE id=? FOR UPDATE", [row.user_id]);
+      if (!accounts[0]?.email) throw new Error("Adresse e-mail du client introuvable");
+      const amount = amountMinor / 100;
+      const method = String(row.method || "crypto");
+      const reference = String(row.provider_reference || paymentId);
+      const invoice = await createDepositInvoiceAttachment({
+        id: paymentId, createdAt: row.created_at, customerName: profiles[0].username,
+        customerEmail: String(accounts[0].email), method, reference,
+        transactionId: row.transaction_id, orderId: row.order_id,
+        depositedAmount: amount, depositedCurrency: "USD", creditedAmount: amount, creditedCurrency: "USD",
+      });
+      const formatted = `${amount.toLocaleString("fr-FR", { minimumFractionDigits: 2, maximumFractionDigits: 2 })} USD`;
+      await enqueueUserNotification(conn, row.user_id, `payment-confirmed-${paymentId}`, {
+        subject: "Confirmation de dépôt — BUZZ BOOSTER",
+        title: "Votre dépôt est confirmé",
+        category: "Paiement",
+        message: "Votre dépôt a été confirmé et votre portefeuille USD a été crédité.",
+        details: { "Montant du dépôt": formatted, "Montant crédité": formatted, "Méthode": method, "Référence": reference },
+        note: "Votre facture de dépôt est jointe à cet e-mail au format PDF.",
+        attachments: [invoice],
+      });
+    }
+    await conn.commit();
+    return { ok: true, alreadyCredited: false, amountUsd: amountMinor / 100, newBalanceUsd: after / 100 };
+  } catch (err) {
+    await conn.rollback(); logger.error({ err, paymentId }, "manual crypto credit failed");
+    return { ok: false, error: "Crédit du solde USD échoué (réessayez)", status: 500 };
+  } finally { conn.release(); }
+}
+
+/** Marque un dépôt crypto comme échec/rejeté, seulement s'il n'a pas déjà été crédité. */
+export async function rejectCryptoDeposit(paymentId: string, status: "failed" | "rejected"): Promise<{ ok: boolean; error?: string; status?: number }> {
+  const [result] = await getMysqlPool().execute(
+    "UPDATE payments SET status=? WHERE id=? AND provider='izipay' AND credited_at IS NULL",
+    [status, paymentId],
+  );
+  if ((result as { affectedRows?: number }).affectedRows) return { ok: true };
+  const [rows] = await getMysqlPool().execute<RowDataPacket[]>("SELECT credited_at FROM payments WHERE id=? AND provider='izipay'", [paymentId]);
+  if (!rows[0]) return { ok: false, error: "Dépôt crypto introuvable", status: 404 };
+  return { ok: false, error: "Ce dépôt a déjà été crédité — un remboursement manuel est nécessaire.", status: 409 };
 }

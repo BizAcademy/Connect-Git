@@ -97039,7 +97039,7 @@ async function requireAdmin(req, res, next) {
 
 // src/routes/health.ts
 var router = (0, import_express.Router)();
-var BUILD_TIME = "2026-12-19T03:25:23.818Z";
+var BUILD_TIME = "2026-12-20T18:47:10.559Z";
 router.get("/healthz", async (_req, res) => {
   try {
     await getMysqlPool().query("SELECT 1");
@@ -99754,10 +99754,323 @@ init_currency();
 init_deposits();
 init_bizconnectpay_deposits();
 
+// src/lib/izipay.ts
+init_notification_outbox();
+init_deposit_invoice();
+init_mysql();
+init_logger();
+import crypto8 from "node:crypto";
+var CRYPTO_DEPOSIT_FEE_BPS = 150;
+var RETRIEVE_SPACING_MS = 1500;
+var retrieveQueue = Promise.resolve();
+var nextRetrieveAt = 0;
+var retrieveCooldownUntil = 0;
+async function paceIntentRetrieval() {
+  let release;
+  const previous = retrieveQueue;
+  retrieveQueue = new Promise((resolve) => {
+    release = resolve;
+  });
+  await previous;
+  try {
+    const delay = Math.max(nextRetrieveAt, retrieveCooldownUntil) - Date.now();
+    if (delay > 0) await new Promise((resolve) => setTimeout(resolve, delay));
+    nextRetrieveAt = Date.now() + RETRIEVE_SPACING_MS;
+  } finally {
+    release();
+  }
+}
+function noteRateLimit(response) {
+  const retryAfter = response.headers.get("retry-after");
+  const seconds = retryAfter == null ? NaN : Number(retryAfter);
+  const milliseconds = Number.isFinite(seconds) ? seconds * 1e3 : retryAfter ? Date.parse(retryAfter) - Date.now() : NaN;
+  const delay = Number.isFinite(milliseconds) ? Math.min(Math.max(milliseconds, 0), 5 * 6e4) : 6e4;
+  retrieveCooldownUntil = Math.max(retrieveCooldownUntil, Date.now() + delay);
+}
+function quoteCryptoDeposit(amountMinor) {
+  if (!Number.isSafeInteger(amountMinor) || amountMinor <= 0) throw new Error("Montant USD invalide");
+  const feeMinor = Math.round(amountMinor * CRYPTO_DEPOSIT_FEE_BPS / 1e4);
+  return { feeMinor, chargeMinor: amountMinor + feeMinor };
+}
+function storedCryptoCharge(amountMinor, feeMinor, chargeMinor) {
+  if (!Number.isSafeInteger(amountMinor) || amountMinor <= 0 || !Number.isSafeInteger(feeMinor) || feeMinor < 0 || !Number.isSafeInteger(amountMinor + feeMinor) || (chargeMinor == null ? feeMinor !== 0 : chargeMinor !== amountMinor + feeMinor)) {
+    throw new Error("Montants du paiement incoh\xE9rents");
+  }
+  return chargeMinor ?? amountMinor;
+}
+function parseUsdMinor(value) {
+  if (typeof value !== "string" || !/^(?:0|[1-9]\d{0,6})(?:\.\d{1,2})?$/.test(value)) return null;
+  const [whole, cents = ""] = value.split(".");
+  const minor3 = Number(whole) * 100 + Number(cents.padEnd(2, "0"));
+  return minor3 > 0 && Number.isSafeInteger(minor3) ? minor3 : null;
+}
+function apiBase() {
+  const key2 = process.env["IZIPAY_API_KEY"];
+  if (!key2 || !/^sk_(test|live)_/.test(key2)) throw new Error("Cl\xE9 IziChange Pay non configur\xE9e");
+  return key2.startsWith("sk_test_") ? "https://api.sandbox-pay.izichange.com" : "https://api.pay.izichange.com";
+}
+async function api(path7, init) {
+  const base = apiBase();
+  const response = await fetch(`${base}/v1/payment-intents${path7}`, {
+    method: init?.method ?? "GET",
+    headers: {
+      Authorization: `Bearer ${process.env["IZIPAY_API_KEY"]}`,
+      ...init ? { "Content-Type": "application/json", "Idempotency-Key": init.idempotencyKey } : {}
+    },
+    body: init ? JSON.stringify(init.body) : void 0,
+    signal: AbortSignal.timeout(1e4)
+  });
+  if (!response.ok) {
+    if (response.status === 429 && !init) noteRateLimit(response);
+    throw new Error(`IziChange Pay a r\xE9pondu ${response.status}`);
+  }
+  const value = await response.json();
+  if (!value || typeof value !== "object" || typeof value.id !== "string") throw new Error("R\xE9ponse IziChange Pay invalide");
+  return value;
+}
+function createIntent(amountMinor, reference, returnUrl, email) {
+  return api("", {
+    method: "POST",
+    idempotencyKey: reference,
+    body: {
+      requestedCurrencyType: "fiat",
+      currencyRequested: "USD",
+      amountRequested: `${Math.floor(amountMinor / 100)}.${String(amountMinor % 100).padStart(2, "0")}`,
+      merchantReference: reference,
+      idempotencyKey: reference,
+      returnUrl,
+      customerEmail: email,
+      collectCustomerInformation: true,
+      expiresInMinutes: 30,
+      language: "fr"
+    }
+  });
+}
+async function retrieveIntent(id) {
+  if (!/^[a-zA-Z0-9_-]{1,128}$/.test(id)) throw new Error("Identifiant d'intention invalide");
+  await paceIntentRetrieval();
+  return api(`/${encodeURIComponent(id)}`);
+}
+function verifyIzipayWebhook(raw, header) {
+  const secret = process.env["IZIPAY_WEBHOOK_SECRET"];
+  if (!secret || !raw || !header || !/^sha256=[0-9a-f]{64}$/i.test(header)) throw new Error("Signature absente");
+  const expected = crypto8.createHmac("sha256", secret).update(raw).digest();
+  const actual = Buffer.from(header.slice(7), "hex");
+  if (actual.length !== expected.length || !crypto8.timingSafeEqual(actual, expected)) throw new Error("Signature invalide");
+  const body = JSON.parse(raw);
+  if (!Number.isInteger(body.timestamp)) throw new Error("Webhook sans horodatage");
+  if (typeof body.event !== "string" || typeof body.data?.intentId !== "string") throw new Error("Webhook invalide");
+  return { event: body.event, data: { intentId: body.data.intentId }, stale: Math.abs(Date.now() / 1e3 - body.timestamp) > 300 };
+}
+async function reconcileCryptoPayment(paymentId) {
+  const db = getMysqlPool();
+  const [rows] = await db.execute("SELECT * FROM payments WHERE id=? AND provider='izipay'", [paymentId]);
+  const payment = rows[0];
+  if (!payment || !payment.provider_reference) throw new Error("Intention crypto introuvable");
+  const chargedMinor = storedCryptoCharge(
+    Number(payment.amount_minor),
+    Number(payment.fee_minor),
+    payment.charge_minor == null ? null : Number(payment.charge_minor)
+  );
+  const intent = await retrieveIntent(String(payment.provider_reference));
+  if (intent.id !== payment.provider_reference || intent.merchantReference !== payment.order_id || intent.currencyRequested !== "USD" || intent.requestedCurrencyType !== "fiat" || parseUsdMinor(intent.amountRequested) !== chargedMinor) {
+    throw new Error("Incoh\xE9rence entre le paiement et l'intention IziChange Pay");
+  }
+  const irregular = intent.status === "irregular" || intent.paymentResult != null && intent.paymentResult !== "exact" || intent.irregularStatus != null && !["none", ""].includes(intent.irregularStatus);
+  const conn = await db.getConnection();
+  try {
+    await conn.beginTransaction();
+    const [locked] = await conn.execute("SELECT * FROM payments WHERE id=? FOR UPDATE", [paymentId]);
+    const row = locked[0];
+    if (!row || row.provider !== "izipay" || row.provider_reference !== intent.id || row.order_id !== payment.order_id || Number(row.amount_minor) !== Number(payment.amount_minor) || Number(row.fee_minor) !== Number(payment.fee_minor) || storedCryptoCharge(
+      Number(row.amount_minor),
+      Number(row.fee_minor),
+      row.charge_minor == null ? null : Number(row.charge_minor)
+    ) !== chargedMinor) {
+      throw new Error("Paiement modifi\xE9");
+    }
+    if (row.credited_at) {
+      await conn.commit();
+      return "completed";
+    }
+    if (irregular) {
+      await conn.execute("UPDATE payments SET status='irregular' WHERE id=?", [paymentId]);
+      await conn.commit();
+      return "irregular";
+    }
+    if (intent.status === "completed") {
+      const [profiles] = await conn.execute("SELECT balance_usd_minor,username FROM profiles WHERE user_id=? FOR UPDATE", [row.user_id]);
+      if (!profiles[0]) throw new Error("Profil introuvable");
+      const before = Number(profiles[0].balance_usd_minor), after = before + Number(row.amount_minor);
+      await conn.execute("UPDATE profiles SET balance_usd_minor=? WHERE user_id=?", [after, row.user_id]);
+      await conn.execute(
+        "INSERT INTO wallet_transactions (id,user_id,amount_minor,balance_after_minor,currency,type,reference_type,reference_id) VALUES (?,?,?,?, 'USD','deposit','payment',?)",
+        [crypto8.randomUUID(), row.user_id, row.amount_minor, after, paymentId]
+      );
+      await conn.execute("INSERT INTO balance_audit_log (user_id,previous_balance_minor,new_balance_minor,reason) VALUES (?,?,?,'crypto_usd_deposit')", [row.user_id, before, after]);
+      await conn.execute(
+        "UPDATE payments SET status='completed',credited_at=NOW(),completed_at=NOW(),balance_before_minor=?,balance_after_minor=? WHERE id=?",
+        [before, after, paymentId]
+      );
+      if (notificationsEnabled()) {
+        const [accounts] = await conn.execute(
+          "SELECT email FROM users WHERE id=? FOR UPDATE",
+          [row.user_id]
+        );
+        if (!accounts[0]?.email) throw new Error("Adresse e-mail du client introuvable");
+        const amount2 = Number(row.amount_minor) / 100;
+        const method = String(row.method || "crypto");
+        const reference = String(row.reference || paymentId);
+        const invoice = await createDepositInvoiceAttachment({
+          id: paymentId,
+          createdAt: row.created_at,
+          customerName: profiles[0].username,
+          customerEmail: String(accounts[0].email),
+          method,
+          reference,
+          transactionId: row.transaction_id,
+          orderId: row.order_id,
+          depositedAmount: amount2,
+          depositedCurrency: "USD",
+          creditedAmount: amount2,
+          creditedCurrency: "USD"
+        });
+        const formattedAmount = `${amount2.toLocaleString("fr-FR", {
+          minimumFractionDigits: 2,
+          maximumFractionDigits: 2
+        })} USD`;
+        await enqueueUserNotification(conn, row.user_id, `payment-confirmed-${paymentId}`, {
+          subject: "Confirmation de d\xE9p\xF4t \u2014 BUZZ BOOSTER",
+          title: "Votre d\xE9p\xF4t est confirm\xE9",
+          category: "Paiement",
+          message: "Votre d\xE9p\xF4t a \xE9t\xE9 confirm\xE9 et votre portefeuille USD a \xE9t\xE9 cr\xE9dit\xE9.",
+          details: {
+            "Montant du d\xE9p\xF4t": formattedAmount,
+            "Montant cr\xE9dit\xE9": formattedAmount,
+            "M\xE9thode": method,
+            "R\xE9f\xE9rence": reference
+          },
+          note: "Votre facture de d\xE9p\xF4t est jointe \xE0 cet e-mail au format PDF.",
+          attachments: [invoice]
+        });
+      }
+      await conn.commit();
+      return "completed";
+    }
+    const status = ["expired", "failed", "canceled", "cancelled"].includes(intent.status) ? intent.status : "pending";
+    await conn.execute("UPDATE payments SET status=? WHERE id=?", [status, paymentId]);
+    await conn.commit();
+    return status;
+  } catch (err) {
+    await conn.rollback();
+    throw err;
+  } finally {
+    conn.release();
+  }
+}
+async function creditCryptoDepositManually(paymentId, actorUserId) {
+  const conn = await getMysqlPool().getConnection();
+  try {
+    await conn.beginTransaction();
+    const [locked] = await conn.execute("SELECT * FROM payments WHERE id=? FOR UPDATE", [paymentId]);
+    const row = locked[0];
+    if (!row) {
+      await conn.rollback();
+      return { ok: false, error: "Paiement introuvable", status: 404 };
+    }
+    if (row.provider !== "izipay") {
+      await conn.rollback();
+      return { ok: false, error: "Ce d\xE9p\xF4t n'est pas un d\xE9p\xF4t crypto", status: 400 };
+    }
+    if (row.credited_at) {
+      await conn.commit();
+      return { ok: true, alreadyCredited: true, amountUsd: 0, newBalanceUsd: null };
+    }
+    const amountMinor = Number(row.amount_minor);
+    if (!Number.isFinite(amountMinor) || amountMinor <= 0) {
+      await conn.rollback();
+      return { ok: false, error: "Montant de d\xE9p\xF4t invalide", status: 400 };
+    }
+    const [profiles] = await conn.execute("SELECT balance_usd_minor,username FROM profiles WHERE user_id=? FOR UPDATE", [row.user_id]);
+    if (!profiles[0]) {
+      await conn.rollback();
+      return { ok: false, error: "Profil introuvable", status: 404 };
+    }
+    const before = Number(profiles[0].balance_usd_minor);
+    const after = before + amountMinor;
+    const [ins] = await conn.execute(
+      "INSERT IGNORE INTO wallet_transactions (id,user_id,amount_minor,balance_after_minor,currency,type,reference_type,reference_id) VALUES (?,?,?,?, 'USD','deposit','payment',?)",
+      [crypto8.randomUUID(), row.user_id, amountMinor, after, paymentId]
+    );
+    if (ins.affectedRows === 0) {
+      await conn.commit();
+      return { ok: true, alreadyCredited: true, amountUsd: 0, newBalanceUsd: null };
+    }
+    await conn.execute("UPDATE profiles SET balance_usd_minor=? WHERE user_id=?", [after, row.user_id]);
+    await conn.execute(
+      "INSERT INTO balance_audit_log (user_id,previous_balance_minor,new_balance_minor,reason,actor_user_id) VALUES (?,?,?,'crypto_usd_deposit_manual',?)",
+      [row.user_id, before, after, actorUserId]
+    );
+    await conn.execute(
+      "UPDATE payments SET status='completed',credited_at=NOW(),completed_at=NOW(),balance_before_minor=?,balance_after_minor=? WHERE id=?",
+      [before, after, paymentId]
+    );
+    if (notificationsEnabled()) {
+      const [accounts] = await conn.execute("SELECT email FROM users WHERE id=? FOR UPDATE", [row.user_id]);
+      if (!accounts[0]?.email) throw new Error("Adresse e-mail du client introuvable");
+      const amount2 = amountMinor / 100;
+      const method = String(row.method || "crypto");
+      const reference = String(row.provider_reference || paymentId);
+      const invoice = await createDepositInvoiceAttachment({
+        id: paymentId,
+        createdAt: row.created_at,
+        customerName: profiles[0].username,
+        customerEmail: String(accounts[0].email),
+        method,
+        reference,
+        transactionId: row.transaction_id,
+        orderId: row.order_id,
+        depositedAmount: amount2,
+        depositedCurrency: "USD",
+        creditedAmount: amount2,
+        creditedCurrency: "USD"
+      });
+      const formatted = `${amount2.toLocaleString("fr-FR", { minimumFractionDigits: 2, maximumFractionDigits: 2 })} USD`;
+      await enqueueUserNotification(conn, row.user_id, `payment-confirmed-${paymentId}`, {
+        subject: "Confirmation de d\xE9p\xF4t \u2014 BUZZ BOOSTER",
+        title: "Votre d\xE9p\xF4t est confirm\xE9",
+        category: "Paiement",
+        message: "Votre d\xE9p\xF4t a \xE9t\xE9 confirm\xE9 et votre portefeuille USD a \xE9t\xE9 cr\xE9dit\xE9.",
+        details: { "Montant du d\xE9p\xF4t": formatted, "Montant cr\xE9dit\xE9": formatted, "M\xE9thode": method, "R\xE9f\xE9rence": reference },
+        note: "Votre facture de d\xE9p\xF4t est jointe \xE0 cet e-mail au format PDF.",
+        attachments: [invoice]
+      });
+    }
+    await conn.commit();
+    return { ok: true, alreadyCredited: false, amountUsd: amountMinor / 100, newBalanceUsd: after / 100 };
+  } catch (err) {
+    await conn.rollback();
+    logger.error({ err, paymentId }, "manual crypto credit failed");
+    return { ok: false, error: "Cr\xE9dit du solde USD \xE9chou\xE9 (r\xE9essayez)", status: 500 };
+  } finally {
+    conn.release();
+  }
+}
+async function rejectCryptoDeposit(paymentId, status) {
+  const [result] = await getMysqlPool().execute(
+    "UPDATE payments SET status=? WHERE id=? AND provider='izipay' AND credited_at IS NULL",
+    [status, paymentId]
+  );
+  if (result.affectedRows) return { ok: true };
+  const [rows] = await getMysqlPool().execute("SELECT credited_at FROM payments WHERE id=? AND provider='izipay'", [paymentId]);
+  if (!rows[0]) return { ok: false, error: "D\xE9p\xF4t crypto introuvable", status: 404 };
+  return { ok: false, error: "Ce d\xE9p\xF4t a d\xE9j\xE0 \xE9t\xE9 cr\xE9dit\xE9 \u2014 un remboursement manuel est n\xE9cessaire.", status: 409 };
+}
+
 // src/lib/operator-logos.ts
 init_logger();
 init_mysql();
-import crypto8 from "node:crypto";
+import crypto9 from "node:crypto";
 import path from "node:path";
 import { promises as fs } from "node:fs";
 var KEY_PREFIX = "operator_logo_";
@@ -99799,7 +100112,7 @@ async function uploadOperatorLogoFile(operatorCode, fileBuffer, mimeType) {
   const ext = mimeType.includes("svg") ? "svg" : mimeType.includes("png") ? "png" : "jpg";
   const safeCode = operatorCode.replace(/[^a-zA-Z0-9_-]/g, "").slice(0, 80);
   if (!safeCode) throw new Error("Invalid operator code");
-  const filename = `${safeCode}-${crypto8.randomBytes(8).toString("hex")}.${ext}`;
+  const filename = `${safeCode}-${crypto9.randomBytes(8).toString("hex")}.${ext}`;
   await fs.mkdir(LOGO_DIR, { recursive: true });
   await fs.writeFile(path.join(LOGO_DIR, filename), fileBuffer, { flag: "wx" });
   const publicUrl = `${LOGO_URL_PREFIX}${encodeURIComponent(filename)}?t=${Date.now()}`;
@@ -99829,7 +100142,7 @@ function operatorLogoPath(filename) {
 // src/lib/afribapay.ts
 init_logger();
 init_operator_health();
-import crypto9 from "node:crypto";
+import crypto10 from "node:crypto";
 var API_USER = process.env["AFRIBAPAY_API_USER"] ?? "";
 var API_KEY = process.env["AFRIBAPAY_API_KEY"] ?? "";
 var MERCHANT_KEY = process.env["AFRIBAPAY_MERCHANT_KEY"] ?? "";
@@ -100231,11 +100544,11 @@ function verifyWebhookSignature(rawBody, headerSign) {
   if (!API_KEY) return false;
   if (!headerSign) return false;
   const data = typeof rawBody === "string" ? rawBody : rawBody.toString("utf8");
-  const computed = crypto9.createHmac("sha256", API_KEY).update(data, "utf8").digest("hex");
+  const computed = crypto10.createHmac("sha256", API_KEY).update(data, "utf8").digest("hex");
   const a = Buffer.from(computed, "utf8");
   const b = Buffer.from(String(headerSign).trim().toLowerCase(), "utf8");
   if (a.length !== b.length) return false;
-  return crypto9.timingSafeEqual(a, b);
+  return crypto10.timingSafeEqual(a, b);
 }
 function isSuccessStatus(s) {
   if (!s) return false;
@@ -100831,7 +101144,7 @@ router3.get("/admin/deposits", requireUser, requireAdmin, async (req, res) => {
       clauses.push("(p.provider_reference LIKE ? OR p.user_id LIKE ? OR pr.username LIKE ? OR pr.email LIKE ?)");
       args.push(...Array(4).fill(`%${q.search}%`));
     }
-    const [rows] = await getMysqlPool().execute(`SELECT p.id,p.user_id,p.amount_minor amount,p.status,p.method,p.provider_reference reference,p.created_at,p.bonus_amount_minor bonus_amount,p.bonus_status,p.bonus_credited_at,p.credited_at,p.country,p.currency,pr.username user_username,pr.email user_email FROM payments p LEFT JOIN profiles pr ON pr.user_id=p.user_id WHERE ${clauses.join(" AND ")} ORDER BY p.created_at DESC LIMIT ?`, [...args, limit]);
+    const [rows] = await getMysqlPool().execute(`SELECT p.id,p.user_id,p.amount_minor amount,p.status,p.method,p.provider,p.provider_reference reference,p.created_at,p.bonus_amount_minor bonus_amount,p.bonus_status,p.bonus_credited_at,p.credited_at,p.country,p.currency,pr.username user_username,pr.email user_email FROM payments p LEFT JOIN profiles pr ON pr.user_id=p.user_id WHERE ${clauses.join(" AND ")} ORDER BY p.created_at DESC LIMIT ?`, [...args, limit]);
     const deposits = rows.map((r) => ({ ...r, amount: Number(r.amount) / 100, bonus_amount: Number(r.bonus_amount) / 100, bonus_status: String(r.bonus_status) }));
     const localDeposits = deposits.filter((r) => r.currency !== "USD");
     res.json({ deposits, counters: { total: deposits.length, total_amount_fcfa: localDeposits.reduce((a, r) => a + r.amount, 0), total_amount_usd: deposits.filter((r) => r.currency === "USD").reduce((a, r) => a + r.amount, 0), bonus_pending: localDeposits.filter((r) => r.bonus_status === "pending").length, bonus_credited: localDeposits.filter((r) => r.bonus_status === "credited").length, bonus_credited_fcfa: localDeposits.filter((r) => r.bonus_status === "credited").reduce((a, r) => a + r.bonus_amount, 0), bonus_eligible: localDeposits.filter((r) => r.amount >= BONUS_THRESHOLD_FCFA).length }, bonus_rule: { threshold_fcfa: BONUS_THRESHOLD_FCFA, bonus_fcfa: BONUS_AMOUNT_FCFA } });
@@ -100860,6 +101173,16 @@ router3.post("/admin/deposits/:id/status", requireUser, requireAdmin, async (req
   return result.ok ? res.json({ ok: true, already_credited: result.alreadyCredited, amount_credited: result.amountCredited, bonus_credited: result.bonusCredited, new_balance: result.newBalance }) : res.status(result.status ?? 500).json({ error: result.error });
 });
 router3.post("/admin/deposits/:id/credit-bonus", requireUser, requireAdmin, async (_req, res) => res.status(409).json({ error: "Le cr\xE9dit de bonus doit \xEAtre trait\xE9 par le service de paiement" }));
+router3.post("/admin/deposits/:id/crypto-credit", requireUser, requireAdmin, actionCodeLimiter, actionCode, async (req, res) => {
+  const result = await creditCryptoDepositManually(String(req.params.id), req.userId);
+  return result.ok ? res.json({ ok: true, already_credited: result.alreadyCredited, amount_usd: result.amountUsd, new_balance_usd: result.newBalanceUsd }) : res.status(result.status ?? 500).json({ error: result.error });
+});
+router3.post("/admin/deposits/:id/crypto-reject", requireUser, requireAdmin, async (req, res) => {
+  const status = String(req.body?.status || "rejected");
+  if (!["failed", "rejected"].includes(status)) return res.status(400).json({ error: "statut invalide" });
+  const result = await rejectCryptoDeposit(String(req.params.id), status);
+  return result.ok ? res.json({ ok: true }) : res.status(result.status ?? 500).json({ error: result.error });
+});
 router3.get("/admin/transactions", requireUser, requireAdmin, async (req, res) => {
   try {
     const limit = String(req.query.limit) === "all" ? 1e5 : Math.min(Math.max(Number(req.query.limit) || 200, 1), 1e3);
@@ -101098,7 +101421,7 @@ init_mysql();
 // src/lib/support.ts
 init_logger();
 init_mysql();
-import crypto10 from "node:crypto";
+import crypto11 from "node:crypto";
 import path3 from "node:path";
 import { promises as fs3 } from "node:fs";
 var SupportError = class extends Error {
@@ -101126,7 +101449,7 @@ async function appendMessage(userId, input) {
     [userId]
   );
   if (Number(counts[0]?.n || 0) >= 200) throw new SupportError("Limite de messages atteinte pour ce fil de support (max 200)", 429);
-  const id = crypto10.randomUUID();
+  const id = crypto11.randomUUID();
   await getMysqlPool().execute("INSERT INTO support_messages (id, user_id, sender, sender_user_id, text, image_filename) VALUES (?, ?, ?, ?, ?, ?)", [id, userId, input.sender, input.sender_user_id, text, input.image_filename ?? null]);
   return { id, ts: (/* @__PURE__ */ new Date()).toISOString(), sender: input.sender, sender_user_id: input.sender_user_id, text, image_filename: input.image_filename };
 }
@@ -101165,7 +101488,7 @@ async function saveImageDataUrl(userId, data) {
   if (!buffer.length || buffer.length > 5 * 1024 * 1024) throw new SupportError("Image trop volumineuse (max 5 MB)", 413);
   const ext = m[1].toLowerCase() === "jpeg" ? "jpg" : m[1].toLowerCase();
   if (!contentMatchesMime(buffer, `image/${ext === "jpg" ? "jpeg" : ext}`)) throw new SupportError("Format d'image invalide", 400);
-  const name = `${userId.replace(/[^a-zA-Z0-9_-]/g, "")}-${crypto10.randomBytes(8).toString("hex")}.${ext}`;
+  const name = `${userId.replace(/[^a-zA-Z0-9_-]/g, "")}-${crypto11.randomBytes(8).toString("hex")}.${ext}`;
   await fs3.mkdir(UPLOADS, { recursive: true });
   await fs3.writeFile(path3.join(UPLOADS, name), buffer, { flag: "wx" });
   return name;
@@ -102021,222 +102344,6 @@ var import_express7 = __toESM(require_express2(), 1);
 init_mysql();
 init_logger();
 import crypto12 from "node:crypto";
-
-// src/lib/izipay.ts
-init_notification_outbox();
-init_deposit_invoice();
-init_mysql();
-import crypto11 from "node:crypto";
-var CRYPTO_DEPOSIT_FEE_BPS = 150;
-var RETRIEVE_SPACING_MS = 1500;
-var retrieveQueue = Promise.resolve();
-var nextRetrieveAt = 0;
-var retrieveCooldownUntil = 0;
-async function paceIntentRetrieval() {
-  let release;
-  const previous = retrieveQueue;
-  retrieveQueue = new Promise((resolve) => {
-    release = resolve;
-  });
-  await previous;
-  try {
-    const delay = Math.max(nextRetrieveAt, retrieveCooldownUntil) - Date.now();
-    if (delay > 0) await new Promise((resolve) => setTimeout(resolve, delay));
-    nextRetrieveAt = Date.now() + RETRIEVE_SPACING_MS;
-  } finally {
-    release();
-  }
-}
-function noteRateLimit(response) {
-  const retryAfter = response.headers.get("retry-after");
-  const seconds = retryAfter == null ? NaN : Number(retryAfter);
-  const milliseconds = Number.isFinite(seconds) ? seconds * 1e3 : retryAfter ? Date.parse(retryAfter) - Date.now() : NaN;
-  const delay = Number.isFinite(milliseconds) ? Math.min(Math.max(milliseconds, 0), 5 * 6e4) : 6e4;
-  retrieveCooldownUntil = Math.max(retrieveCooldownUntil, Date.now() + delay);
-}
-function quoteCryptoDeposit(amountMinor) {
-  if (!Number.isSafeInteger(amountMinor) || amountMinor <= 0) throw new Error("Montant USD invalide");
-  const feeMinor = Math.round(amountMinor * CRYPTO_DEPOSIT_FEE_BPS / 1e4);
-  return { feeMinor, chargeMinor: amountMinor + feeMinor };
-}
-function storedCryptoCharge(amountMinor, feeMinor, chargeMinor) {
-  if (!Number.isSafeInteger(amountMinor) || amountMinor <= 0 || !Number.isSafeInteger(feeMinor) || feeMinor < 0 || !Number.isSafeInteger(amountMinor + feeMinor) || (chargeMinor == null ? feeMinor !== 0 : chargeMinor !== amountMinor + feeMinor)) {
-    throw new Error("Montants du paiement incoh\xE9rents");
-  }
-  return chargeMinor ?? amountMinor;
-}
-function parseUsdMinor(value) {
-  if (typeof value !== "string" || !/^(?:0|[1-9]\d{0,6})(?:\.\d{1,2})?$/.test(value)) return null;
-  const [whole, cents = ""] = value.split(".");
-  const minor3 = Number(whole) * 100 + Number(cents.padEnd(2, "0"));
-  return minor3 > 0 && Number.isSafeInteger(minor3) ? minor3 : null;
-}
-function apiBase() {
-  const key2 = process.env["IZIPAY_API_KEY"];
-  if (!key2 || !/^sk_(test|live)_/.test(key2)) throw new Error("Cl\xE9 IziChange Pay non configur\xE9e");
-  return key2.startsWith("sk_test_") ? "https://api.sandbox-pay.izichange.com" : "https://api.pay.izichange.com";
-}
-async function api(path7, init) {
-  const base = apiBase();
-  const response = await fetch(`${base}/v1/payment-intents${path7}`, {
-    method: init?.method ?? "GET",
-    headers: {
-      Authorization: `Bearer ${process.env["IZIPAY_API_KEY"]}`,
-      ...init ? { "Content-Type": "application/json", "Idempotency-Key": init.idempotencyKey } : {}
-    },
-    body: init ? JSON.stringify(init.body) : void 0,
-    signal: AbortSignal.timeout(1e4)
-  });
-  if (!response.ok) {
-    if (response.status === 429 && !init) noteRateLimit(response);
-    throw new Error(`IziChange Pay a r\xE9pondu ${response.status}`);
-  }
-  const value = await response.json();
-  if (!value || typeof value !== "object" || typeof value.id !== "string") throw new Error("R\xE9ponse IziChange Pay invalide");
-  return value;
-}
-function createIntent(amountMinor, reference, returnUrl, email) {
-  return api("", {
-    method: "POST",
-    idempotencyKey: reference,
-    body: {
-      requestedCurrencyType: "fiat",
-      currencyRequested: "USD",
-      amountRequested: `${Math.floor(amountMinor / 100)}.${String(amountMinor % 100).padStart(2, "0")}`,
-      merchantReference: reference,
-      idempotencyKey: reference,
-      returnUrl,
-      customerEmail: email,
-      collectCustomerInformation: true,
-      expiresInMinutes: 30,
-      language: "fr"
-    }
-  });
-}
-async function retrieveIntent(id) {
-  if (!/^[a-zA-Z0-9_-]{1,128}$/.test(id)) throw new Error("Identifiant d'intention invalide");
-  await paceIntentRetrieval();
-  return api(`/${encodeURIComponent(id)}`);
-}
-function verifyIzipayWebhook(raw, header) {
-  const secret = process.env["IZIPAY_WEBHOOK_SECRET"];
-  if (!secret || !raw || !header || !/^sha256=[0-9a-f]{64}$/i.test(header)) throw new Error("Signature absente");
-  const expected = crypto11.createHmac("sha256", secret).update(raw).digest();
-  const actual = Buffer.from(header.slice(7), "hex");
-  if (actual.length !== expected.length || !crypto11.timingSafeEqual(actual, expected)) throw new Error("Signature invalide");
-  const body = JSON.parse(raw);
-  if (!Number.isInteger(body.timestamp)) throw new Error("Webhook sans horodatage");
-  if (typeof body.event !== "string" || typeof body.data?.intentId !== "string") throw new Error("Webhook invalide");
-  return { event: body.event, data: { intentId: body.data.intentId }, stale: Math.abs(Date.now() / 1e3 - body.timestamp) > 300 };
-}
-async function reconcileCryptoPayment(paymentId) {
-  const db = getMysqlPool();
-  const [rows] = await db.execute("SELECT * FROM payments WHERE id=? AND provider='izipay'", [paymentId]);
-  const payment = rows[0];
-  if (!payment || !payment.provider_reference) throw new Error("Intention crypto introuvable");
-  const chargedMinor = storedCryptoCharge(
-    Number(payment.amount_minor),
-    Number(payment.fee_minor),
-    payment.charge_minor == null ? null : Number(payment.charge_minor)
-  );
-  const intent = await retrieveIntent(String(payment.provider_reference));
-  if (intent.id !== payment.provider_reference || intent.merchantReference !== payment.order_id || intent.currencyRequested !== "USD" || intent.requestedCurrencyType !== "fiat" || parseUsdMinor(intent.amountRequested) !== chargedMinor) {
-    throw new Error("Incoh\xE9rence entre le paiement et l'intention IziChange Pay");
-  }
-  const irregular = intent.status === "irregular" || intent.paymentResult != null && intent.paymentResult !== "exact" || intent.irregularStatus != null && !["none", ""].includes(intent.irregularStatus);
-  const conn = await db.getConnection();
-  try {
-    await conn.beginTransaction();
-    const [locked] = await conn.execute("SELECT * FROM payments WHERE id=? FOR UPDATE", [paymentId]);
-    const row = locked[0];
-    if (!row || row.provider !== "izipay" || row.provider_reference !== intent.id || row.order_id !== payment.order_id || Number(row.amount_minor) !== Number(payment.amount_minor) || Number(row.fee_minor) !== Number(payment.fee_minor) || storedCryptoCharge(
-      Number(row.amount_minor),
-      Number(row.fee_minor),
-      row.charge_minor == null ? null : Number(row.charge_minor)
-    ) !== chargedMinor) {
-      throw new Error("Paiement modifi\xE9");
-    }
-    if (row.credited_at) {
-      await conn.commit();
-      return "completed";
-    }
-    if (irregular) {
-      await conn.execute("UPDATE payments SET status='irregular' WHERE id=?", [paymentId]);
-      await conn.commit();
-      return "irregular";
-    }
-    if (intent.status === "completed") {
-      const [profiles] = await conn.execute("SELECT balance_usd_minor,username FROM profiles WHERE user_id=? FOR UPDATE", [row.user_id]);
-      if (!profiles[0]) throw new Error("Profil introuvable");
-      const before = Number(profiles[0].balance_usd_minor), after = before + Number(row.amount_minor);
-      await conn.execute("UPDATE profiles SET balance_usd_minor=? WHERE user_id=?", [after, row.user_id]);
-      await conn.execute(
-        "INSERT INTO wallet_transactions (id,user_id,amount_minor,balance_after_minor,currency,type,reference_type,reference_id) VALUES (?,?,?,?, 'USD','deposit','payment',?)",
-        [crypto11.randomUUID(), row.user_id, row.amount_minor, after, paymentId]
-      );
-      await conn.execute("INSERT INTO balance_audit_log (user_id,previous_balance_minor,new_balance_minor,reason) VALUES (?,?,?,'crypto_usd_deposit')", [row.user_id, before, after]);
-      await conn.execute(
-        "UPDATE payments SET status='completed',credited_at=NOW(),completed_at=NOW(),balance_before_minor=?,balance_after_minor=? WHERE id=?",
-        [before, after, paymentId]
-      );
-      if (notificationsEnabled()) {
-        const [accounts] = await conn.execute(
-          "SELECT email FROM users WHERE id=? FOR UPDATE",
-          [row.user_id]
-        );
-        if (!accounts[0]?.email) throw new Error("Adresse e-mail du client introuvable");
-        const amount2 = Number(row.amount_minor) / 100;
-        const method = String(row.method || "crypto");
-        const reference = String(row.reference || paymentId);
-        const invoice = await createDepositInvoiceAttachment({
-          id: paymentId,
-          createdAt: row.created_at,
-          customerName: profiles[0].username,
-          customerEmail: String(accounts[0].email),
-          method,
-          reference,
-          transactionId: row.transaction_id,
-          orderId: row.order_id,
-          depositedAmount: amount2,
-          depositedCurrency: "USD",
-          creditedAmount: amount2,
-          creditedCurrency: "USD"
-        });
-        const formattedAmount = `${amount2.toLocaleString("fr-FR", {
-          minimumFractionDigits: 2,
-          maximumFractionDigits: 2
-        })} USD`;
-        await enqueueUserNotification(conn, row.user_id, `payment-confirmed-${paymentId}`, {
-          subject: "Confirmation de d\xE9p\xF4t \u2014 BUZZ BOOSTER",
-          title: "Votre d\xE9p\xF4t est confirm\xE9",
-          category: "Paiement",
-          message: "Votre d\xE9p\xF4t a \xE9t\xE9 confirm\xE9 et votre portefeuille USD a \xE9t\xE9 cr\xE9dit\xE9.",
-          details: {
-            "Montant du d\xE9p\xF4t": formattedAmount,
-            "Montant cr\xE9dit\xE9": formattedAmount,
-            "M\xE9thode": method,
-            "R\xE9f\xE9rence": reference
-          },
-          note: "Votre facture de d\xE9p\xF4t est jointe \xE0 cet e-mail au format PDF.",
-          attachments: [invoice]
-        });
-      }
-      await conn.commit();
-      return "completed";
-    }
-    const status = ["expired", "failed", "canceled", "cancelled"].includes(intent.status) ? intent.status : "pending";
-    await conn.execute("UPDATE payments SET status=? WHERE id=?", [status, paymentId]);
-    await conn.commit();
-    return status;
-  } catch (err) {
-    await conn.rollback();
-    throw err;
-  } finally {
-    conn.release();
-  }
-}
-
-// src/routes/izipay.ts
 var router7 = (0, import_express7.Router)();
 var webhookInFlight = /* @__PURE__ */ new Set();
 async function processCryptoWebhook(intentId) {

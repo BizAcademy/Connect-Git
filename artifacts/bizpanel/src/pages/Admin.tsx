@@ -2892,6 +2892,49 @@ const AdminPayments = () => {
     }
   };
 
+  // Un dépôt crypto (izipay) crédite le solde USD, séparé du solde FCFA.
+  const isCrypto = (p: any) => p.provider === "izipay" || p.currency === "USD" || p.method === "crypto";
+  const canAct = (p: any) => (isCrypto(p) ? ["pending", "irregular"].includes(p.status) : p.status === "pending");
+
+  // Validation manuelle d'un dépôt crypto : demande le code d'action admin.
+  const [cryptoTarget, setCryptoTarget] = useState<any | null>(null);
+  const [actionCode, setActionCode] = useState("");
+  const [cryptoBusy, setCryptoBusy] = useState(false);
+
+  const confirmCryptoCredit = async () => {
+    if (!cryptoTarget || !actionCode.trim()) return;
+    setCryptoBusy(true);
+    try {
+      const r = await adminApiFetch(`/api/admin/deposits/${cryptoTarget.id}/crypto-credit`, {
+        method: "POST",
+        headers: { "X-Admin-Action-Code": actionCode.trim() },
+        body: JSON.stringify({}),
+      });
+      toast.success(r.already_credited
+        ? "Ce dépôt était déjà crédité"
+        : `Solde USD crédité : ${Number(cryptoTarget.amount).toLocaleString("fr-FR", { minimumFractionDigits: 2 })} USD`);
+      setCryptoTarget(null); setActionCode("");
+      load();
+    } catch (err: any) {
+      toast.error(err?.message || "Erreur lors du crédit USD");
+    } finally {
+      setCryptoBusy(false);
+    }
+  };
+
+  const rejectCrypto = async (id: string) => {
+    try {
+      await adminApiFetch(`/api/admin/deposits/${id}/crypto-reject`, {
+        method: "POST",
+        body: JSON.stringify({ status: "rejected" }),
+      });
+      toast.success("Dépôt crypto rejeté");
+      load();
+    } catch (err: any) {
+      toast.error(err?.message || "Erreur lors du rejet");
+    }
+  };
+
   return (
     <div className="space-y-4">
       <div className="flex items-center justify-between">
@@ -2904,18 +2947,21 @@ const AdminPayments = () => {
             <Card key={p.id}>
               <CardContent className="p-4 flex items-center gap-3 flex-wrap">
                 <div className="flex-1 min-w-0">
-                  <p className="font-bold text-sm">{Number(p.amount).toLocaleString("fr-FR", { minimumFractionDigits: p.currency === "USD" ? 2 : 0 })} {p.currency || "XAF"}</p>
+                  <p className="font-bold text-sm">
+                    {Number(p.amount).toLocaleString("fr-FR", { minimumFractionDigits: p.currency === "USD" ? 2 : 0 })} {p.currency || "XAF"}
+                    {isCrypto(p) && <span className="ml-1 text-[10px] font-medium text-violet-600">crypto · solde USD</span>}
+                  </p>
                   <p className="text-xs text-muted-foreground">{(p.profiles as any)?.username} · {formatPaymentMethod(p.method)}</p>
                   <p className="text-xs text-muted-foreground">{new Date(p.created_at).toLocaleDateString("fr-FR")}</p>
                   {p.reference && <p className="text-xs text-muted-foreground">Réf: {p.reference}</p>}
                 </div>
-                <span className={`text-xs px-2 py-0.5 rounded-full font-medium ${p.status === "completed" ? "bg-green-100 text-green-700" : p.status === "rejected" ? "bg-red-100 text-red-700" : "bg-yellow-100 text-yellow-700"}`}>
-                  {p.status === "completed" ? "Validé" : p.status === "rejected" ? "Rejeté" : "En attente"}
+                <span className={`text-xs px-2 py-0.5 rounded-full font-medium ${p.status === "completed" ? "bg-green-100 text-green-700" : ["rejected", "failed"].includes(p.status) ? "bg-red-100 text-red-700" : p.status === "irregular" ? "bg-orange-100 text-orange-700" : "bg-yellow-100 text-yellow-700"}`}>
+                  {p.status === "completed" ? "Validé" : p.status === "rejected" ? "Rejeté" : p.status === "failed" ? "Échec" : p.status === "irregular" ? "Irrégulier" : "En attente"}
                 </span>
-                {p.status === "pending" && p.method !== "crypto" && (
+                {canAct(p) && (
                   <div className="flex gap-1">
-                    <Button size="sm" className="h-7 px-2 text-xs" onClick={() => validate(p)}>Valider</Button>
-                    <Button size="sm" variant="destructive" className="h-7 px-2 text-xs" onClick={() => reject(p.id)}>Rejeter</Button>
+                    <Button size="sm" className="h-7 px-2 text-xs" onClick={() => isCrypto(p) ? setCryptoTarget(p) : validate(p)}>Valider</Button>
+                    <Button size="sm" variant="destructive" className="h-7 px-2 text-xs" onClick={() => isCrypto(p) ? rejectCrypto(p.id) : reject(p.id)}>Rejeter</Button>
                   </div>
                 )}
               </CardContent>
@@ -2923,6 +2969,46 @@ const AdminPayments = () => {
           ))}
         </div>
       )}
+
+      {/* Validation manuelle d'un dépôt crypto → crédit du solde USD */}
+      <Dialog open={!!cryptoTarget} onOpenChange={(o) => { if (!o) { setCryptoTarget(null); setActionCode(""); } }}>
+        <DialogContent className="max-w-sm">
+          <DialogHeader>
+            <DialogTitle>Créditer le solde USD</DialogTitle>
+            <DialogDescription>
+              Validation manuelle d'un dépôt crypto, sans attendre la confirmation du service de paiement. Ne le faites que si vous avez vérifié vous-même que le dépôt est bien arrivé.
+            </DialogDescription>
+          </DialogHeader>
+          {cryptoTarget && (
+            <div className="space-y-3">
+              <div className="rounded-lg bg-muted p-3 text-sm">
+                <p className="font-bold">{Number(cryptoTarget.amount).toLocaleString("fr-FR", { minimumFractionDigits: 2 })} USD</p>
+                <p className="text-xs text-muted-foreground">{(cryptoTarget.profiles as any)?.username}</p>
+                {cryptoTarget.reference && <p className="text-xs text-muted-foreground">Réf: {cryptoTarget.reference}</p>}
+              </div>
+              <div className="space-y-2">
+                <Label className="text-xs">Code de confirmation</Label>
+                <Input
+                  type="password"
+                  value={actionCode}
+                  onChange={e => setActionCode(e.target.value)}
+                  placeholder="••••••"
+                  autoComplete="off"
+                  className="h-9"
+                  onKeyDown={(e) => { if (e.key === "Enter" && actionCode.trim() && !cryptoBusy) confirmCryptoCredit(); }}
+                />
+                <p className="text-xs text-muted-foreground">Le montant est crédité instantanément sur le solde USD du client.</p>
+              </div>
+            </div>
+          )}
+          <DialogFooter>
+            <Button variant="ghost" size="sm" onClick={() => { setCryptoTarget(null); setActionCode(""); }}>Annuler</Button>
+            <Button size="sm" onClick={confirmCryptoCredit} disabled={cryptoBusy || !actionCode.trim()}>
+              {cryptoBusy ? "Crédit…" : "Créditer le solde USD"}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
     </div>
   );
 };

@@ -16,6 +16,7 @@ import { callProvider, parseProviderId, getProvider, loadProviderConfig, updateP
 import { NON_CFA_COUNTRIES_INFO, setRateOverrides } from "../lib/currency";
 import { BONUS_AMOUNT_FCFA, BONUS_THRESHOLD_FCFA, creditDeposit, markPaymentStatus, fetchPayment } from "../lib/deposits";
 import { reconcileBizPayment } from "../lib/bizconnectpay-deposits";
+import { creditCryptoDepositManually, rejectCryptoDeposit } from "../lib/izipay";
 import { deleteOperatorLogo, fetchOperatorLogos, uploadOperatorLogoFile } from "../lib/operator-logos";
 import { listCountries } from "../lib/afribapay";
 import multer from "multer";
@@ -405,7 +406,7 @@ router.post("/admin/users/:userId/password", requireUser, requireAdmin, actionCo
   return res.json({ ok: true, user_id: id });
 });
 
-router.get("/admin/deposits", requireUser, requireAdmin, async (req, res) => { try { const q: any = req.query, limit = Math.min(Math.max(Number(q.limit) || 200, 1), 1000), clauses = ["1=1"], args: any[] = []; for (const key of ["status", "bonus_status"]) if (q[key] && q[key] !== "all") { clauses.push(`p.${key}=?`); args.push(q[key]); } if (q.min_amount) { clauses.push("p.amount_minor>=?"); args.push(Math.round(Number(q.min_amount) * 100)); } if (q.max_amount) { clauses.push("p.amount_minor<=?"); args.push(Math.round(Number(q.max_amount) * 100)); } if (q.search) { clauses.push("(p.provider_reference LIKE ? OR p.user_id LIKE ? OR pr.username LIKE ? OR pr.email LIKE ?)"); args.push(...Array(4).fill(`%${q.search}%`)); } const [rows] = await getMysqlPool().execute<RowDataPacket[]>(`SELECT p.id,p.user_id,p.amount_minor amount,p.status,p.method,p.provider_reference reference,p.created_at,p.bonus_amount_minor bonus_amount,p.bonus_status,p.bonus_credited_at,p.credited_at,p.country,p.currency,pr.username user_username,pr.email user_email FROM payments p LEFT JOIN profiles pr ON pr.user_id=p.user_id WHERE ${clauses.join(" AND ")} ORDER BY p.created_at DESC LIMIT ?`, [...args, limit]); const deposits: Array<RowDataPacket & { amount: number; bonus_amount: number; bonus_status: string }> = rows.map(r => ({ ...r, amount: Number(r.amount) / 100, bonus_amount: Number(r.bonus_amount) / 100, bonus_status: String(r.bonus_status) })); const localDeposits = deposits.filter(r=>r.currency!=="USD"); res.json({ deposits, counters: { total: deposits.length, total_amount_fcfa: localDeposits.reduce((a,r) => a+r.amount,0), total_amount_usd: deposits.filter(r=>r.currency==="USD").reduce((a,r)=>a+r.amount,0), bonus_pending: localDeposits.filter(r=>r.bonus_status==="pending").length, bonus_credited: localDeposits.filter(r=>r.bonus_status==="credited").length, bonus_credited_fcfa: localDeposits.filter(r=>r.bonus_status==="credited").reduce((a,r)=>a+r.bonus_amount,0), bonus_eligible: localDeposits.filter(r=>r.amount>=BONUS_THRESHOLD_FCFA).length }, bonus_rule: { threshold_fcfa: BONUS_THRESHOLD_FCFA, bonus_fcfa: BONUS_AMOUNT_FCFA } }); } catch (err) { logger.error({err},"deposits"); res.status(500).json({error:"Erreur interne"}); } });
+router.get("/admin/deposits", requireUser, requireAdmin, async (req, res) => { try { const q: any = req.query, limit = Math.min(Math.max(Number(q.limit) || 200, 1), 1000), clauses = ["1=1"], args: any[] = []; for (const key of ["status", "bonus_status"]) if (q[key] && q[key] !== "all") { clauses.push(`p.${key}=?`); args.push(q[key]); } if (q.min_amount) { clauses.push("p.amount_minor>=?"); args.push(Math.round(Number(q.min_amount) * 100)); } if (q.max_amount) { clauses.push("p.amount_minor<=?"); args.push(Math.round(Number(q.max_amount) * 100)); } if (q.search) { clauses.push("(p.provider_reference LIKE ? OR p.user_id LIKE ? OR pr.username LIKE ? OR pr.email LIKE ?)"); args.push(...Array(4).fill(`%${q.search}%`)); } const [rows] = await getMysqlPool().execute<RowDataPacket[]>(`SELECT p.id,p.user_id,p.amount_minor amount,p.status,p.method,p.provider,p.provider_reference reference,p.created_at,p.bonus_amount_minor bonus_amount,p.bonus_status,p.bonus_credited_at,p.credited_at,p.country,p.currency,pr.username user_username,pr.email user_email FROM payments p LEFT JOIN profiles pr ON pr.user_id=p.user_id WHERE ${clauses.join(" AND ")} ORDER BY p.created_at DESC LIMIT ?`, [...args, limit]); const deposits: Array<RowDataPacket & { amount: number; bonus_amount: number; bonus_status: string }> = rows.map(r => ({ ...r, amount: Number(r.amount) / 100, bonus_amount: Number(r.bonus_amount) / 100, bonus_status: String(r.bonus_status) })); const localDeposits = deposits.filter(r=>r.currency!=="USD"); res.json({ deposits, counters: { total: deposits.length, total_amount_fcfa: localDeposits.reduce((a,r) => a+r.amount,0), total_amount_usd: deposits.filter(r=>r.currency==="USD").reduce((a,r)=>a+r.amount,0), bonus_pending: localDeposits.filter(r=>r.bonus_status==="pending").length, bonus_credited: localDeposits.filter(r=>r.bonus_status==="credited").length, bonus_credited_fcfa: localDeposits.filter(r=>r.bonus_status==="credited").reduce((a,r)=>a+r.bonus_amount,0), bonus_eligible: localDeposits.filter(r=>r.amount>=BONUS_THRESHOLD_FCFA).length }, bonus_rule: { threshold_fcfa: BONUS_THRESHOLD_FCFA, bonus_fcfa: BONUS_AMOUNT_FCFA } }); } catch (err) { logger.error({err},"deposits"); res.status(500).json({error:"Erreur interne"}); } });
 router.post("/admin/deposits/:id/status", requireUser, requireAdmin, async (req,res) => {
   const status=String(req.body?.status||"");
   if (!["completed","failed","rejected","pending"].includes(status)) return res.status(400).json({error:"statut invalide"});
@@ -426,6 +427,21 @@ router.post("/admin/deposits/:id/status", requireUser, requireAdmin, async (req,
     : res.status(result.status ?? 500).json({ error:result.error });
 });
 router.post("/admin/deposits/:id/credit-bonus", requireUser, requireAdmin, async (_req,res) => res.status(409).json({error:"Le crédit de bonus doit être traité par le service de paiement"}));
+
+// Validation manuelle d'un dépôt crypto : crédite le solde USD. Action sensible
+// (contourne la vérification automatique du service de paiement) → code d'action.
+router.post("/admin/deposits/:id/crypto-credit", requireUser, requireAdmin, actionCodeLimiter, actionCode, async (req: AuthedRequest, res) => {
+  const result = await creditCryptoDepositManually(String(req.params.id), req.userId!);
+  return result.ok
+    ? res.json({ ok: true, already_credited: result.alreadyCredited, amount_usd: result.amountUsd, new_balance_usd: result.newBalanceUsd })
+    : res.status(result.status ?? 500).json({ error: result.error });
+});
+router.post("/admin/deposits/:id/crypto-reject", requireUser, requireAdmin, async (req, res) => {
+  const status = String(req.body?.status || "rejected");
+  if (!["failed", "rejected"].includes(status)) return res.status(400).json({ error: "statut invalide" });
+  const result = await rejectCryptoDeposit(String(req.params.id), status as "failed" | "rejected");
+  return result.ok ? res.json({ ok: true }) : res.status(result.status ?? 500).json({ error: result.error });
+});
 
 router.get("/admin/transactions", requireUser, requireAdmin, async (req,res) => {
   try {
