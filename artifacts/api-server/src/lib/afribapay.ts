@@ -1,5 +1,6 @@
 import crypto from "node:crypto";
 import type { RowDataPacket } from "mysql2/promise";
+import { Agent, fetch as undiciFetch } from "undici";
 import { logger } from "./logger";
 import { getMysqlPool } from "./mysql";
 import {
@@ -66,11 +67,27 @@ const TOKEN_BACKOFF_MS = 20_000; // 20 s cooldown after auth failure
 // Cloudflare, et figeait les promesses « inflight » partagées (token/pays), ce
 // qui cassait /payments/countries pour tout le monde jusqu'au redémarrage.
 const AFRIBAPAY_TIMEOUT_MS = 12_000;
+
+// AfribaPay filtre les appels par adresse IP (liste blanche). Le serveur est en
+// double pile IPv4/IPv6 et api.afribapay.com publie des adresses IPv6 : les
+// appels partaient donc en IPv6 (2a01:…), adresse absente de la liste blanche,
+// et AfribaPay refusait le jeton. On force l'IPv4 — l'adresse inscrite chez
+// AfribaPay — pour CES appels uniquement ; BizConnectPay et les autres services
+// gardent leur comportement réseau actuel.
+const afribapayIpv4Agent = new Agent({
+  connect: { family: 4, autoSelectFamily: false } as unknown as Agent.Options["connect"],
+});
+
 async function afribapayFetch(url: string, init: RequestInit = {}): Promise<Response> {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), AFRIBAPAY_TIMEOUT_MS);
   try {
-    return await fetch(url, { ...init, signal: controller.signal });
+    const r = await undiciFetch(url, {
+      ...(init as Record<string, unknown>),
+      signal: controller.signal,
+      dispatcher: afribapayIpv4Agent,
+    } as Parameters<typeof undiciFetch>[1]);
+    return r as unknown as Response;
   } catch (err) {
     if ((err as { name?: string } | null)?.name === "AbortError") {
       throw new AfribapayApiError(504, null, "Le service de paiement met trop de temps à répondre");

@@ -139,7 +139,10 @@ function handleAfribapayError(err: unknown, res: import("express").Response) {
     // Surface the real AfribaPay message when available (e.g. "This phone number is unavailable for testing purposes")
     const realMsg = extractAfribapayMessage(err.payload);
     const userFacingError = realMsg || err.message || "Erreur de paiement";
-    const httpStatus = err.status === 404 || err.status === 403 ? 400 : 502;
+    // 503 et non 502 : Cloudflare remplace toute réponse 502 de l'origine par sa
+    // propre page HTML, que le front ne peut pas lire (« Unexpected token '<' »).
+    // Un 503 est transmis tel quel, avec notre message d'erreur en JSON.
+    const httpStatus = err.status === 404 || err.status === 403 ? 400 : 503;
     return res.status(httpStatus).json({ error: userFacingError });
   }
   logger.error({ err }, "AfribaPay unexpected error");

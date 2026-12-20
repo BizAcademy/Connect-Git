@@ -19,7 +19,9 @@ const adminSameOrigin: RequestHandler = (req, res, next) => {
 };
 export function bizError(err: unknown, res: Response) {
   logger.warn({ event: "BIZCONNECTPAY_UNAVAILABLE" }, "BizConnectPay request could not be confirmed");
-  return res.status(err instanceof BizError && err.status === 503 ? 503 : 502)
+  // Toujours 503 : Cloudflare remplace les 502 de l'origine par sa page HTML,
+  // ce qui masquait ce message d'erreur au client.
+  return res.status(503)
     .json({ error: err instanceof BizError ? err.message : "Vérification BizConnectPay temporairement indisponible. Ne relancez pas le dépôt." });
 }
 router.get("/admin/deposit-gateway", requireUser, requireAdmin, async (_req, res) => {

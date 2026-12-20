@@ -35,7 +35,8 @@
     "pino": "^9",
     "pino-http": "^10",
     "proxy-addr": "^2.0.8",
-    "qrcode": "^1.5.4"
+    "qrcode": "^1.5.4",
+    "undici": "^6.29.2"
   },
   "devDependencies": {
     "@types/bcryptjs": "^3.0.0",

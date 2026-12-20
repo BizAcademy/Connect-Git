@@ -497,17 +497,23 @@ router.get("/admin/egress-ip", requireUser, requireAdmin, async (_req, res) => {
   // avec un timeout dur : au lieu d'un 502 opaque, on obtient l'erreur précise.
   const race = <T,>(p: Promise<T>, ms: number): Promise<T> =>
     Promise.race([p, new Promise<never>((_, rej) => setTimeout(() => rej(new Error(`délai dépassé (${ms} ms)`)), ms))]);
-  let countries_probe: { ok: boolean; count?: number; ms: number; error?: string };
+  let countries_probe: { ok: boolean; count?: number; ms: number; error?: string; status?: number; detail?: string };
   const t0 = Date.now();
   try {
     const list = await race(listAllowedCountries(true), 15000);
     countries_probe = { ok: true, count: Array.isArray(list) ? list.length : 0, ms: Date.now() - t0 };
   } catch (err) {
-    countries_probe = { ok: false, ms: Date.now() - t0, error: (err as Error)?.message || String(err) };
+    const e = err as { message?: string; status?: number; payload?: unknown };
+    let detail: string | undefined;
+    try { detail = e.payload ? JSON.stringify(e.payload).slice(0, 300) : undefined; } catch { /* ignore */ }
+    countries_probe = { ok: false, ms: Date.now() - t0, error: e.message || String(err), status: e.status, detail };
   }
 
+  // Adresse IPv6 de sortie éventuelle (ipify ne répond qu'en IPv4).
+  const egress_ipv6 = Object.values(sources).find((v) => typeof v === "string" && v.includes(":")) || null;
+
   return res.json({
-    egress_ip, sources,
+    egress_ip, egress_ipv6, sources,
     afribapay_reachable, afribapay_status, afribapay_error,
     afribapay_configured: isAfribapayConfigured(),
     deposit_gateway, gateway_error,
