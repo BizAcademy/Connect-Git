@@ -1864,6 +1864,7 @@ type AdminUserRow = {
   whatsapp: string | null;
   country: string | null;
   balance: number;
+  balance_usd?: number;
   is_active: boolean;
   created_at: string;
   affiliate_earnings?: number;
@@ -2216,6 +2217,7 @@ const AdminUsers = () => {
       whatsapp: u.whatsapp || "",
       country: u.country || "",
       balance: u.balance,
+      balance_usd: u.balance_usd ?? 0,
       is_active: u.is_active,
     });
   };
@@ -2513,6 +2515,11 @@ const AdminUsers = () => {
             <div>
               <Label className="text-xs">Solde (FCFA)</Label>
               <Input type="number" min={0} value={form.balance ?? 0} onChange={e => setForm({ ...form, balance: Number(e.target.value) })} className="h-10 mt-1" />
+            </div>
+            <div>
+              <Label className="text-xs">Solde (USD)</Label>
+              <Input type="number" min={0} step="0.01" value={form.balance_usd ?? 0} onChange={e => setForm({ ...form, balance_usd: Number(e.target.value) })} className="h-10 mt-1" />
+              <p className="text-[11px] text-muted-foreground mt-1">Solde crypto/USD, séparé du solde FCFA.</p>
             </div>
             <div className="sm:col-span-2 flex items-center gap-2 pt-1">
               <input

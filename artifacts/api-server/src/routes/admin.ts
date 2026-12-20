@@ -337,8 +337,8 @@ router.get("/admin/users", requireUser, requireAdmin, async (req, res) => {
   const search = String(req.query.search || "").trim(), limit = Math.min(Math.max(Number(req.query.limit) || 100, 1), 2000), offset = Math.max(Number(req.query.offset) || 0, 0), term = `%${search}%`;
   try { const [requester] = await getMysqlPool().execute<RowDataPacket[]>("SELECT email FROM users WHERE id=?", [authReq.userId!]); const main = String(requester[0]?.email || "").toLowerCase() === MAIN_ADMIN_EMAIL;
     const where = search ? "WHERE (p.username LIKE ? OR p.email LIKE ? OR u.email LIKE ?)" : ""; const args: any[] = search ? [term, term, term] : [];
-    const [rows] = await getMysqlPool().execute<RowDataPacket[]>(`SELECT p.user_id,p.username,COALESCE(p.email,u.email) email,p.country,p.currency,p.balance_minor balance,p.affiliate_earnings_minor affiliate_earnings,IF(u.disabled_at IS NULL,TRUE,FALSE) is_active,u.created_at,IF(ur.user_id IS NULL,'user','admin') role FROM profiles p JOIN users u ON u.id=p.user_id LEFT JOIN user_roles ur ON ur.user_id=p.user_id AND ur.role='admin' ${where} ORDER BY u.created_at DESC LIMIT ? OFFSET ?`, [...args, limit, offset]);
-    let users = rows.map(r => ({ ...r, balance: Number(r.balance) / 100, affiliate_earnings: Number(r.affiliate_earnings) / 100, is_main_admin: String(r.email).toLowerCase() === MAIN_ADMIN_EMAIL })); if (!main) users = users.filter(x => !x.is_main_admin); res.json({ users, total_count: null, has_more: rows.length === limit, requester_is_main_admin: main });
+    const [rows] = await getMysqlPool().execute<RowDataPacket[]>(`SELECT p.user_id,p.username,COALESCE(p.email,u.email) email,p.country,p.currency,p.balance_minor balance,p.balance_usd_minor balance_usd,p.affiliate_earnings_minor affiliate_earnings,IF(u.disabled_at IS NULL,TRUE,FALSE) is_active,u.created_at,IF(ur.user_id IS NULL,'user','admin') role FROM profiles p JOIN users u ON u.id=p.user_id LEFT JOIN user_roles ur ON ur.user_id=p.user_id AND ur.role='admin' ${where} ORDER BY u.created_at DESC LIMIT ? OFFSET ?`, [...args, limit, offset]);
+    let users = rows.map(r => ({ ...r, balance: Number(r.balance) / 100, balance_usd: Number(r.balance_usd) / 100, affiliate_earnings: Number(r.affiliate_earnings) / 100, is_main_admin: String(r.email).toLowerCase() === MAIN_ADMIN_EMAIL })); if (!main) users = users.filter(x => !x.is_main_admin); res.json({ users, total_count: null, has_more: rows.length === limit, requester_is_main_admin: main });
   } catch (err) { logger.error({ err }, "admin users list"); res.status(500).json({ error: "Lecture des utilisateurs impossible" }); }
 });
 router.patch("/admin/users/:userId", requireUser, requireAdmin, actionCodeLimiter, actionCode, async (req, res) => {
@@ -346,6 +346,7 @@ router.patch("/admin/users/:userId", requireUser, requireAdmin, actionCodeLimite
   const id = String(req.params.userId), b = req.body || {};
   if (!/^[0-9a-f-]{36}$/i.test(id)) return res.status(400).json({ error: "user_id invalide" });
   if (b.balance !== undefined && (!Number.isFinite(Number(b.balance)) || Number(b.balance) < 0)) return res.status(400).json({ error: "Solde invalide" });
+  if (b.balance_usd !== undefined && (!Number.isFinite(Number(b.balance_usd)) || Number(b.balance_usd) < 0)) return res.status(400).json({ error: "Solde USD invalide" });
   const email = b.email === undefined ? null : typeof b.email === "string" ? b.email.trim().toLowerCase() : "";
   if (email !== null && (email.length > 254 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email))) {
     return res.status(400).json({ error: "Adresse e-mail invalide" });
@@ -353,24 +354,33 @@ router.patch("/admin/users/:userId", requireUser, requireAdmin, actionCodeLimite
   const db = getMysqlPool(), c = await db.getConnection();
   try {
     await c.beginTransaction();
-    const [profile] = await c.execute<RowDataPacket[]>("SELECT balance_minor FROM profiles WHERE user_id=? FOR UPDATE", [id]);
+    const [profile] = await c.execute<RowDataPacket[]>("SELECT balance_minor,balance_usd_minor FROM profiles WHERE user_id=? FOR UPDATE", [id]);
     if (!profile[0]) { await c.rollback(); return res.status(404).json({ error: "Utilisateur introuvable" }); }
     const [account] = await c.execute<RowDataPacket[]>("SELECT email FROM users WHERE id=? FOR UPDATE", [id]);
     if (!account[0]) { await c.rollback(); return res.status(404).json({ error: "Utilisateur introuvable" }); }
     const oldEmail = String(account[0].email);
     let emailChanged = false;
     const before = Number(profile[0].balance_minor), after = b.balance === undefined ? before : Math.round(Number(b.balance) * 100);
+    const beforeUsd = Number(profile[0].balance_usd_minor), afterUsd = b.balance_usd === undefined ? beforeUsd : Math.round(Number(b.balance_usd) * 100);
     const fields: string[] = [], values: any[] = [];
     for (const [key, col] of [["username", "username"], ["country", "country"]] as const) {
       if (typeof b[key] === "string") { fields.push(`${col}=?`); values.push(b[key].trim()); }
     }
     if (b.balance !== undefined) { fields.push("balance_minor=?"); values.push(after); }
+    if (b.balance_usd !== undefined) { fields.push("balance_usd_minor=?"); values.push(afterUsd); }
     if (fields.length) await c.execute(`UPDATE profiles SET ${fields.join(",")} WHERE user_id=?`, [...values, id]);
     if (email !== null) {
       emailChanged = await updateAccountEmail(c, id, oldEmail, email);
     }
     if (typeof b.is_active === "boolean") await c.execute(`UPDATE users SET disabled_at=${b.is_active ? "NULL" : "NOW()"} WHERE id=?`, [id]);
     if (after !== before) { const paymentId = randomUUID(); await c.execute("INSERT INTO payments (id,user_id,provider_reference,amount_minor,currency,status,method,credited_at,balance_before_minor,balance_after_minor) VALUES (?,?,?,?,?,'completed','admin_adjustment',NOW(),?,?)", [paymentId, id, `ADJ-${paymentId}`, after - before, "XAF", before, after]); await c.execute("INSERT INTO wallet_transactions (id,user_id,amount_minor,balance_after_minor,currency,type,reference_type,reference_id) VALUES (?,?,?,?,?,'admin_adjustment','payment',?)", [randomUUID(), id, after - before, after, "XAF", paymentId]); await c.execute("INSERT INTO balance_audit_log (user_id,previous_balance_minor,new_balance_minor,reason,actor_user_id) VALUES (?,?,?,?,?)", [id, before, after, "admin_adjustment", authReq.userId!]); }
+    // Ajustement du solde USD par l'admin : même traçabilité que le FCFA.
+    if (afterUsd !== beforeUsd) {
+      const pid = randomUUID();
+      await c.execute("INSERT INTO payments (id,user_id,provider_reference,amount_minor,currency,status,method,credited_at,balance_before_minor,balance_after_minor) VALUES (?,?,?,?,?,'completed','admin_adjustment',NOW(),?,?)", [pid, id, `ADJ-${pid}`, afterUsd - beforeUsd, "USD", beforeUsd, afterUsd]);
+      await c.execute("INSERT INTO wallet_transactions (id,user_id,amount_minor,balance_after_minor,currency,type,reference_type,reference_id) VALUES (?,?,?,?,?,'admin_adjustment','payment',?)", [randomUUID(), id, afterUsd - beforeUsd, afterUsd, "USD", pid]);
+      await c.execute("INSERT INTO balance_audit_log (user_id,previous_balance_minor,new_balance_minor,reason,actor_user_id) VALUES (?,?,?,?,?)", [id, beforeUsd, afterUsd, "admin_adjustment_usd", authReq.userId!]);
+    }
     await c.commit();
     return res.json({ ok: true, email: email ?? oldEmail, verificationRequired: emailChanged });
   } catch (err) {
