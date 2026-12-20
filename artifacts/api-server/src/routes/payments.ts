@@ -160,7 +160,16 @@ router.get("/payments/bonus-info", (_req, res) => {
 // GET /api/payments/countries — list of supported countries (GN+CD removed)
 // ---------------------------------------------------------------------------
 router.get("/payments/countries", async (req, res) => {
-  if (await depositGateway() === "bizconnectpay") {
+  let gateway: Awaited<ReturnType<typeof depositGateway>>;
+  try {
+    gateway = await depositGateway();
+  } catch (err) {
+    // Jamais laisser remonter une exception non capturée ici : sinon Express
+    // renvoie une page HTML d'erreur que le front ne peut pas lire en JSON.
+    logger.error({ err }, "lecture de l'agrégateur de dépôt impossible");
+    return res.status(503).json({ error: "Service de paiement indisponible" });
+  }
+  if (gateway === "bizconnectpay") {
     try {
       res.set("Cache-Control", "no-store");
       await ensureRatesLoaded();

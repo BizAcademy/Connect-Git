@@ -97039,7 +97039,7 @@ async function requireAdmin(req, res, next) {
 
 // src/routes/health.ts
 var router = (0, import_express.Router)();
-var BUILD_TIME = "2026-12-20T19:52:25.769Z";
+var BUILD_TIME = "2026-12-20T21:53:58.442Z";
 router.get("/healthz", async (_req, res) => {
   try {
     await getMysqlPool().query("SELECT 1");
@@ -100141,6 +100141,7 @@ function operatorLogoPath(filename) {
 
 // src/lib/afribapay.ts
 init_logger();
+init_mysql();
 init_operator_health();
 import crypto10 from "node:crypto";
 var API_USER = process.env["AFRIBAPAY_API_USER"] ?? "";
@@ -100177,10 +100178,25 @@ var cachedToken = null;
 var tokenInflight = null;
 var tokenBackoffUntil = 0;
 var TOKEN_BACKOFF_MS = 2e4;
+var AFRIBAPAY_TIMEOUT_MS = 12e3;
+async function afribapayFetch(url, init = {}) {
+  const controller = new AbortController();
+  const timer5 = setTimeout(() => controller.abort(), AFRIBAPAY_TIMEOUT_MS);
+  try {
+    return await fetch(url, { ...init, signal: controller.signal });
+  } catch (err) {
+    if (err?.name === "AbortError") {
+      throw new AfribapayApiError(504, null, "Le service de paiement met trop de temps \xE0 r\xE9pondre");
+    }
+    throw new AfribapayApiError(502, null, "Service de paiement momentan\xE9ment injoignable");
+  } finally {
+    clearTimeout(timer5);
+  }
+}
 async function fetchNewToken() {
   ensureConfigured();
   const basic = Buffer.from(`${API_USER}:${API_KEY}`).toString("base64");
-  const r = await fetch(`${API_BASE}/v1/token`, {
+  const r = await afribapayFetch(`${API_BASE}/v1/token`, {
     method: "POST",
     headers: {
       Authorization: `Basic ${basic}`,
@@ -100244,7 +100260,7 @@ async function authedFetch(path7, init = {}) {
     Accept: "application/json",
     ...init.headers || {}
   };
-  const r = await fetch(`${API_BASE}${path7}`, { ...init, headers });
+  const r = await afribapayFetch(`${API_BASE}${path7}`, { ...init, headers });
   let body = null;
   const text = await r.text();
   try {
@@ -100256,7 +100272,7 @@ async function authedFetch(path7, init = {}) {
     cachedToken = null;
     const token22 = await getToken2();
     headers.Authorization = `Bearer ${token22}`;
-    const r2 = await fetch(`${API_BASE}${path7}`, { ...init, headers });
+    const r2 = await afribapayFetch(`${API_BASE}${path7}`, { ...init, headers });
     const text2 = await r2.text();
     let body2 = null;
     try {
@@ -100303,15 +100319,56 @@ function isOperatorAvailable(op) {
   }
   return true;
 }
+var COUNTRIES_SNAPSHOT_KEY = "afribapay_countries_snapshot";
+async function loadCountriesSnapshot() {
+  try {
+    const [rows] = await getMysqlPool().execute(
+      "SELECT `value` FROM settings WHERE `key`=? LIMIT 1",
+      [COUNTRIES_SNAPSHOT_KEY]
+    );
+    const raw = rows[0]?.value;
+    if (!raw) return null;
+    const parsed = JSON.parse(String(raw));
+    return Array.isArray(parsed) && parsed.length ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+async function saveCountriesSnapshot(value) {
+  if (!value.length) return;
+  try {
+    await getMysqlPool().execute(
+      "INSERT INTO settings (`key`,`value`) VALUES (?,?) ON DUPLICATE KEY UPDATE `value`=VALUES(`value`)",
+      [COUNTRIES_SNAPSHOT_KEY, JSON.stringify(value)]
+    );
+  } catch (err) {
+    logger.warn({ err }, "AfribaPay: \xE9chec de sauvegarde de l'instantan\xE9 pays");
+  }
+}
 async function listCountries(forceRefresh = false) {
   if (!forceRefresh && countriesCache && countriesCache.expiresAt > Date.now()) {
     return countriesCache.value;
   }
   if (!forceRefresh && countriesInflight) return countriesInflight;
   const run = (async () => {
-    const value = await fetchCountriesFresh();
-    countriesCache = { value, expiresAt: Date.now() + COUNTRIES_TTL_MS };
-    return value;
+    try {
+      const value = await fetchCountriesFresh();
+      countriesCache = { value, expiresAt: Date.now() + COUNTRIES_TTL_MS };
+      void saveCountriesSnapshot(value);
+      return value;
+    } catch (err) {
+      if (countriesCache && countriesCache.value.length) {
+        logger.warn({ err }, "AfribaPay pays: \xE9chec du rafra\xEEchissement, repli sur cache m\xE9moire");
+        return countriesCache.value;
+      }
+      const snapshot2 = await loadCountriesSnapshot();
+      if (snapshot2 && snapshot2.length) {
+        logger.warn({ err }, "AfribaPay pays: \xE9chec du rafra\xEEchissement, repli sur instantan\xE9 en base");
+        countriesCache = { value: snapshot2, expiresAt: Date.now() + COUNTRIES_TTL_MS };
+        return snapshot2;
+      }
+      throw err;
+    }
   })();
   countriesInflight = run;
   run.finally(() => {
@@ -102018,7 +102075,14 @@ router6.get("/payments/bonus-info", (_req, res) => {
   });
 });
 router6.get("/payments/countries", async (req, res) => {
-  if (await depositGateway() === "bizconnectpay") {
+  let gateway;
+  try {
+    gateway = await depositGateway();
+  } catch (err) {
+    logger.error({ err }, "lecture de l'agr\xE9gateur de d\xE9p\xF4t impossible");
+    return res.status(503).json({ error: "Service de paiement indisponible" });
+  }
+  if (gateway === "bizconnectpay") {
     try {
       res.set("Cache-Control", "no-store");
       await ensureRatesLoaded();

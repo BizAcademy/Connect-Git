@@ -1,5 +1,7 @@
 import crypto from "node:crypto";
+import type { RowDataPacket } from "mysql2/promise";
 import { logger } from "./logger";
+import { getMysqlPool } from "./mysql";
 import {
   isOperatorAvailabilityError,
   isOperatorUnavailable,
@@ -59,10 +61,30 @@ let tokenInflight: Promise<TokenEntry> | null = null;
 let tokenBackoffUntil = 0;
 const TOKEN_BACKOFF_MS = 20_000; // 20 s cooldown after auth failure
 
+// Délai maximal pour TOUT appel réseau vers AfribaPay. Sans lui, un AfribaPay
+// lent ou injoignable depuis le serveur bloquait la requête jusqu'au 502 de
+// Cloudflare, et figeait les promesses « inflight » partagées (token/pays), ce
+// qui cassait /payments/countries pour tout le monde jusqu'au redémarrage.
+const AFRIBAPAY_TIMEOUT_MS = 12_000;
+async function afribapayFetch(url: string, init: RequestInit = {}): Promise<Response> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), AFRIBAPAY_TIMEOUT_MS);
+  try {
+    return await fetch(url, { ...init, signal: controller.signal });
+  } catch (err) {
+    if ((err as { name?: string } | null)?.name === "AbortError") {
+      throw new AfribapayApiError(504, null, "Le service de paiement met trop de temps à répondre");
+    }
+    throw new AfribapayApiError(502, null, "Service de paiement momentanément injoignable");
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 async function fetchNewToken(): Promise<TokenEntry> {
   ensureConfigured();
   const basic = Buffer.from(`${API_USER}:${API_KEY}`).toString("base64");
-  const r = await fetch(`${API_BASE}/v1/token`, {
+  const r = await afribapayFetch(`${API_BASE}/v1/token`, {
     method: "POST",
     headers: {
       Authorization: `Basic ${basic}`,
@@ -134,7 +156,7 @@ async function authedFetch(path: string, init: RequestInit = {}): Promise<any> {
     Accept: "application/json",
     ...((init.headers as Record<string, string>) || {}),
   };
-  const r = await fetch(`${API_BASE}${path}`, { ...init, headers });
+  const r = await afribapayFetch(`${API_BASE}${path}`, { ...init, headers });
   let body: any = null;
   const text = await r.text();
   try { body = text ? JSON.parse(text) : null; } catch { body = text; }
@@ -144,7 +166,7 @@ async function authedFetch(path: string, init: RequestInit = {}): Promise<any> {
     cachedToken = null;
     const token2 = await getToken();
     headers.Authorization = `Bearer ${token2}`;
-    const r2 = await fetch(`${API_BASE}${path}`, { ...init, headers });
+    const r2 = await afribapayFetch(`${API_BASE}${path}`, { ...init, headers });
     const text2 = await r2.text();
     let body2: any = null;
     try { body2 = text2 ? JSON.parse(text2) : null; } catch { body2 = text2; }
@@ -230,6 +252,38 @@ function isOperatorAvailable(op: any): boolean {
   return true;
 }
 
+// Instantané persistant (table settings) de la dernière liste pays/opérateurs
+// obtenue avec succès. Sert de repli quand AfribaPay est momentanément
+// injoignable : les moyens de paiement restent affichés à partir de la dernière
+// liste connue au lieu d'un écran en erreur. Survit aux redémarrages (contrairement
+// au cache mémoire, qui était vidé à chaque déploiement).
+const COUNTRIES_SNAPSHOT_KEY = "afribapay_countries_snapshot";
+async function loadCountriesSnapshot(): Promise<CountryEntry[] | null> {
+  try {
+    const [rows] = await getMysqlPool().execute<RowDataPacket[]>(
+      "SELECT `value` FROM settings WHERE `key`=? LIMIT 1",
+      [COUNTRIES_SNAPSHOT_KEY],
+    );
+    const raw = rows[0]?.value;
+    if (!raw) return null;
+    const parsed = JSON.parse(String(raw));
+    return Array.isArray(parsed) && parsed.length ? (parsed as CountryEntry[]) : null;
+  } catch {
+    return null;
+  }
+}
+async function saveCountriesSnapshot(value: CountryEntry[]): Promise<void> {
+  if (!value.length) return;
+  try {
+    await getMysqlPool().execute(
+      "INSERT INTO settings (`key`,`value`) VALUES (?,?) ON DUPLICATE KEY UPDATE `value`=VALUES(`value`)",
+      [COUNTRIES_SNAPSHOT_KEY, JSON.stringify(value)],
+    );
+  } catch (err) {
+    logger.warn({ err }, "AfribaPay: échec de sauvegarde de l'instantané pays");
+  }
+}
+
 export async function listCountries(forceRefresh = false): Promise<CountryEntry[]> {
   // Cache hit
   if (!forceRefresh && countriesCache && countriesCache.expiresAt > Date.now()) {
@@ -239,9 +293,27 @@ export async function listCountries(forceRefresh = false): Promise<CountryEntry[
   if (!forceRefresh && countriesInflight) return countriesInflight;
 
   const run = (async (): Promise<CountryEntry[]> => {
-    const value = await fetchCountriesFresh();
-    countriesCache = { value, expiresAt: Date.now() + COUNTRIES_TTL_MS };
-    return value;
+    try {
+      const value = await fetchCountriesFresh();
+      countriesCache = { value, expiresAt: Date.now() + COUNTRIES_TTL_MS };
+      void saveCountriesSnapshot(value);
+      return value;
+    } catch (err) {
+      // AfribaPay injoignable/lent : plutôt que de casser le dépôt, on ressert la
+      // dernière liste connue — cache mémoire expiré, sinon instantané en base.
+      if (countriesCache && countriesCache.value.length) {
+        logger.warn({ err }, "AfribaPay pays: échec du rafraîchissement, repli sur cache mémoire");
+        return countriesCache.value;
+      }
+      const snapshot = await loadCountriesSnapshot();
+      if (snapshot && snapshot.length) {
+        logger.warn({ err }, "AfribaPay pays: échec du rafraîchissement, repli sur instantané en base");
+        // Réamorce un cache court pour ne pas re-solliciter AfribaPay à chaque requête.
+        countriesCache = { value: snapshot, expiresAt: Date.now() + COUNTRIES_TTL_MS };
+        return snapshot;
+      }
+      throw err;
+    }
   })();
   // Keep the inflight reference on the original promise so concurrent callers
   // receive the same promise and can catch rejections themselves.
