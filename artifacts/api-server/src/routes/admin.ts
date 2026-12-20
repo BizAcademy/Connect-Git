@@ -453,6 +453,42 @@ router.post("/admin/deposits/:id/crypto-reject", requireUser, requireAdmin, asyn
   return result.ok ? res.json({ ok: true }) : res.status(result.status ?? 500).json({ error: result.error });
 });
 
+// Diagnostic : IP publique de SORTIE du serveur (celle qu'AfribaPay voit et doit
+// autoriser) + test de joignabilité d'AfribaPay depuis ce serveur. Lecture seule.
+router.get("/admin/egress-ip", requireUser, requireAdmin, async (_req, res) => {
+  const withTimeout = async (url: string, ms = 8000): Promise<Response> => {
+    const c = new AbortController();
+    const t = setTimeout(() => c.abort(), ms);
+    try { return await fetch(url, { signal: c.signal }); } finally { clearTimeout(t); }
+  };
+  const sources: Record<string, string | null> = { ipify: null, icanhazip: null, ifconfig: null };
+  const probes: Array<[string, string]> = [
+    ["ipify", "https://api.ipify.org"],
+    ["icanhazip", "https://icanhazip.com"],
+    ["ifconfig", "https://ifconfig.me/ip"],
+  ];
+  await Promise.all(probes.map(async ([k, url]) => {
+    try { const r = await withTimeout(url); if (r.ok) sources[k] = (await r.text()).trim(); } catch { /* ignore */ }
+  }));
+  const egress_ip = sources["ipify"] || sources["icanhazip"] || sources["ifconfig"] || null;
+
+  // AfribaPay doit répondre ~401 sans jeton : toute réponse HTTP = joignable.
+  let afribapay_reachable = false;
+  let afribapay_status: number | null = null;
+  let afribapay_error: string | null = null;
+  try {
+    const r = await withTimeout("https://api.afribapay.com/v1/countries", 10000);
+    afribapay_status = r.status;
+    afribapay_reachable = true;
+  } catch (err) {
+    afribapay_error = (err as Error)?.name === "AbortError"
+      ? "timeout — aucune réponse d'AfribaPay (sortie probablement bloquée ou IP non autorisée)"
+      : ((err as Error)?.message || "échec réseau");
+  }
+
+  return res.json({ egress_ip, sources, afribapay_reachable, afribapay_status, afribapay_error });
+});
+
 router.get("/admin/transactions", requireUser, requireAdmin, async (req,res) => {
   try {
     const limit=String(req.query.limit)==="all"?100000:Math.min(Math.max(Number(req.query.limit)||200,1),1000);

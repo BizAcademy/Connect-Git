@@ -97039,7 +97039,7 @@ async function requireAdmin(req, res, next) {
 
 // src/routes/health.ts
 var router = (0, import_express.Router)();
-var BUILD_TIME = "2026-12-20T21:53:58.442Z";
+var BUILD_TIME = "2026-12-20T22:03:13.695Z";
 router.get("/healthz", async (_req, res) => {
   try {
     await getMysqlPool().query("SELECT 1");
@@ -101251,6 +101251,42 @@ router3.post("/admin/deposits/:id/crypto-reject", requireUser, requireAdmin, asy
   if (!["failed", "rejected"].includes(status)) return res.status(400).json({ error: "statut invalide" });
   const result = await rejectCryptoDeposit(String(req.params.id), status);
   return result.ok ? res.json({ ok: true }) : res.status(result.status ?? 500).json({ error: result.error });
+});
+router3.get("/admin/egress-ip", requireUser, requireAdmin, async (_req, res) => {
+  const withTimeout = async (url, ms = 8e3) => {
+    const c = new AbortController();
+    const t = setTimeout(() => c.abort(), ms);
+    try {
+      return await fetch(url, { signal: c.signal });
+    } finally {
+      clearTimeout(t);
+    }
+  };
+  const sources = { ipify: null, icanhazip: null, ifconfig: null };
+  const probes = [
+    ["ipify", "https://api.ipify.org"],
+    ["icanhazip", "https://icanhazip.com"],
+    ["ifconfig", "https://ifconfig.me/ip"]
+  ];
+  await Promise.all(probes.map(async ([k, url]) => {
+    try {
+      const r = await withTimeout(url);
+      if (r.ok) sources[k] = (await r.text()).trim();
+    } catch {
+    }
+  }));
+  const egress_ip = sources["ipify"] || sources["icanhazip"] || sources["ifconfig"] || null;
+  let afribapay_reachable = false;
+  let afribapay_status = null;
+  let afribapay_error = null;
+  try {
+    const r = await withTimeout("https://api.afribapay.com/v1/countries", 1e4);
+    afribapay_status = r.status;
+    afribapay_reachable = true;
+  } catch (err) {
+    afribapay_error = err?.name === "AbortError" ? "timeout \u2014 aucune r\xE9ponse d'AfribaPay (sortie probablement bloqu\xE9e ou IP non autoris\xE9e)" : err?.message || "\xE9chec r\xE9seau";
+  }
+  return res.json({ egress_ip, sources, afribapay_reachable, afribapay_status, afribapay_error });
 });
 router3.get("/admin/transactions", requireUser, requireAdmin, async (req, res) => {
   try {
