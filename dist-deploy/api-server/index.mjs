@@ -97039,7 +97039,7 @@ async function requireAdmin(req, res, next) {
 
 // src/routes/health.ts
 var router = (0, import_express.Router)();
-var BUILD_TIME = "2026-12-20T22:03:13.695Z";
+var BUILD_TIME = "2026-12-20T22:16:14.481Z";
 router.get("/healthz", async (_req, res) => {
   try {
     await getMysqlPool().query("SELECT 1");
@@ -100618,6 +100618,15 @@ function isFailureStatus(s) {
   return x === "FAILED";
 }
 
+// src/lib/deposit-gateway.ts
+init_mysql();
+async function depositGateway() {
+  const [rows] = await getMysqlPool().execute("SELECT `value` FROM settings WHERE `key`='deposit_gateway' LIMIT 1");
+  const value = rows[0]?.value ?? "afribapay";
+  if (value !== "afribapay" && value !== "bizconnectpay") throw new Error("Configuration de d\xE9p\xF4t invalide");
+  return value;
+}
+
 // src/routes/admin.ts
 var import_multer = __toESM(require_multer(), 1);
 
@@ -101286,7 +101295,33 @@ router3.get("/admin/egress-ip", requireUser, requireAdmin, async (_req, res) => 
   } catch (err) {
     afribapay_error = err?.name === "AbortError" ? "timeout \u2014 aucune r\xE9ponse d'AfribaPay (sortie probablement bloqu\xE9e ou IP non autoris\xE9e)" : err?.message || "\xE9chec r\xE9seau";
   }
-  return res.json({ egress_ip, sources, afribapay_reachable, afribapay_status, afribapay_error });
+  let deposit_gateway = null;
+  let gateway_error = null;
+  try {
+    deposit_gateway = await depositGateway();
+  } catch (err) {
+    gateway_error = err?.message || "\xE9chec lecture agr\xE9gateur";
+  }
+  const race = (p, ms) => Promise.race([p, new Promise((_, rej) => setTimeout(() => rej(new Error(`d\xE9lai d\xE9pass\xE9 (${ms} ms)`)), ms))]);
+  let countries_probe;
+  const t0 = Date.now();
+  try {
+    const list = await race(listAllowedCountries(true), 15e3);
+    countries_probe = { ok: true, count: Array.isArray(list) ? list.length : 0, ms: Date.now() - t0 };
+  } catch (err) {
+    countries_probe = { ok: false, ms: Date.now() - t0, error: err?.message || String(err) };
+  }
+  return res.json({
+    egress_ip,
+    sources,
+    afribapay_reachable,
+    afribapay_status,
+    afribapay_error,
+    afribapay_configured: isAfribapayConfigured(),
+    deposit_gateway,
+    gateway_error,
+    countries_probe
+  });
 });
 router3.get("/admin/transactions", requireUser, requireAdmin, async (req, res) => {
   try {
@@ -101815,15 +101850,6 @@ async function afribapayCreditAllowed(local, remote) {
     "AfribaPay: d\xE9p\xF4t incoh\xE9rent"
   );
   return !enforce;
-}
-
-// src/lib/deposit-gateway.ts
-init_mysql();
-async function depositGateway() {
-  const [rows] = await getMysqlPool().execute("SELECT `value` FROM settings WHERE `key`='deposit_gateway' LIMIT 1");
-  const value = rows[0]?.value ?? "afribapay";
-  if (value !== "afribapay" && value !== "bizconnectpay") throw new Error("Configuration de d\xE9p\xF4t invalide");
-  return value;
 }
 
 // src/routes/payments.ts

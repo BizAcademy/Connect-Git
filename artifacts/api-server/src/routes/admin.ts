@@ -18,7 +18,8 @@ import { BONUS_AMOUNT_FCFA, BONUS_THRESHOLD_FCFA, creditDeposit, markPaymentStat
 import { reconcileBizPayment } from "../lib/bizconnectpay-deposits";
 import { creditCryptoDepositManually, rejectCryptoDeposit } from "../lib/izipay";
 import { deleteOperatorLogo, fetchOperatorLogos, uploadOperatorLogoFile } from "../lib/operator-logos";
-import { listCountries } from "../lib/afribapay";
+import { listCountries, listAllowedCountries, isAfribapayConfigured } from "../lib/afribapay";
+import { depositGateway } from "../lib/deposit-gateway";
 import multer from "multer";
 import { contentMatchesMime } from "../lib/file-signature";
 import { weakPasswordReason } from "../lib/password-policy";
@@ -486,7 +487,32 @@ router.get("/admin/egress-ip", requireUser, requireAdmin, async (_req, res) => {
       : ((err as Error)?.message || "échec réseau");
   }
 
-  return res.json({ egress_ip, sources, afribapay_reachable, afribapay_status, afribapay_error });
+  // Agrégateur de dépôt actif.
+  let deposit_gateway: string | null = null;
+  let gateway_error: string | null = null;
+  try { deposit_gateway = await depositGateway(); }
+  catch (err) { gateway_error = (err as Error)?.message || "échec lecture agrégateur"; }
+
+  // Reproduit EXACTEMENT l'appel de /payments/countries (chemin AfribaPay), mais
+  // avec un timeout dur : au lieu d'un 502 opaque, on obtient l'erreur précise.
+  const race = <T,>(p: Promise<T>, ms: number): Promise<T> =>
+    Promise.race([p, new Promise<never>((_, rej) => setTimeout(() => rej(new Error(`délai dépassé (${ms} ms)`)), ms))]);
+  let countries_probe: { ok: boolean; count?: number; ms: number; error?: string };
+  const t0 = Date.now();
+  try {
+    const list = await race(listAllowedCountries(true), 15000);
+    countries_probe = { ok: true, count: Array.isArray(list) ? list.length : 0, ms: Date.now() - t0 };
+  } catch (err) {
+    countries_probe = { ok: false, ms: Date.now() - t0, error: (err as Error)?.message || String(err) };
+  }
+
+  return res.json({
+    egress_ip, sources,
+    afribapay_reachable, afribapay_status, afribapay_error,
+    afribapay_configured: isAfribapayConfigured(),
+    deposit_gateway, gateway_error,
+    countries_probe,
+  });
 });
 
 router.get("/admin/transactions", requireUser, requireAdmin, async (req,res) => {
