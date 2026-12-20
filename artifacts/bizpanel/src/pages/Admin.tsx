@@ -729,6 +729,22 @@ const paymentStatusMap: Record<string, { label: string; color: string }> = {
   expired: { label: "Expiré", color: "bg-gray-100 text-gray-700" },
 };
 
+// Statuts de commande considérés comme définitifs : inutile de resolliciter le
+// fournisseur pour ceux-là lors d'un rafraîchissement du journal admin.
+const FINAL_TX_STATUSES = new Set(["completed", "canceled", "cancelled", "refunded", "rejected", "failed"]);
+
+// Compare deux listes de lignes sur quelques champs clés. Sert à éviter de
+// remplacer l'état (et donc de re-rendre tout le tableau + perdre la position
+// de défilement) quand un sondage périodique ne rapporte aucun changement.
+function sameRowsSnapshot(a: any[], b: any[], fields: string[]): boolean {
+  if (a === b) return true;
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    for (const f of fields) if (a[i]?.[f] !== b[i]?.[f]) return false;
+  }
+  return true;
+}
+
 const AdminTransactions = () => {
   const [rows, setRows] = useState<TxRow[]>([]);
   const [loading, setLoading] = useState(true);
@@ -788,7 +804,7 @@ const AdminTransactions = () => {
     try {
       // Source the unified journal from the server (service-role, RLS-bypass).
       const headers = await getAuthHeaders();
-      const r = await authedFetch("/api/admin/transactions?limit=all", {
+      const r = await authedFetch("/api/admin/transactions?limit=1000", {
         headers,
       });
       if (!r.ok) {
@@ -837,23 +853,32 @@ const AdminTransactions = () => {
         };
       });
 
-      // Trigger an admin-side sync for any non-final order so the journal
-      // reflects fresh provider statuses (and fires auto-refunds when the
-      // provider says canceled/refunded). Admin endpoint bypasses ownership.
-      const ordersForSync = serverRows
-        .filter((r) => r.type === "order" && r.external_order_id)
-        .map((r) => ({ id: r.id, status: r.status, external_order_id: r.external_order_id, provider: r.provider }));
-      const synced = await syncOrdersStatus(ordersForSync, { admin: true });
-      const statusByRowId = new Map(synced.map((s) => [s.id, s.status]));
-      const updated = serverRows.map((r) => {
-        if (r.type !== "order") return r;
-        const ns = statusByRowId.get(r.id);
-        if (!ns || ns === r.status) return r;
-        const m = orderStatusMap[ns] || { label: ns, color: "bg-gray-100 text-gray-700" };
-        return { ...r, status: ns, status_label: m.label, status_color: m.color };
-      });
+      // Synchronisation fournisseur UNIQUEMENT lors d'un chargement explicite
+      // (ouverture de l'onglet, bouton Actualiser), jamais sur le sondage
+      // périodique : sinon on interroge le fournisseur pour chaque commande non
+      // finale à chaque tick, ce qui alourdissait fortement la page. Le sondage
+      // se contente de relire le journal en base (rapide).
+      let updated = serverRows;
+      if (!silent) {
+        const ordersForSync = serverRows
+          .filter((r) => r.type === "order" && r.external_order_id && !FINAL_TX_STATUSES.has((r.status || "").toLowerCase()))
+          .map((r) => ({ id: r.id, status: r.status, external_order_id: r.external_order_id, provider: r.provider }));
+        if (ordersForSync.length) {
+          const synced = await syncOrdersStatus(ordersForSync, { admin: true });
+          const statusByRowId = new Map(synced.map((s) => [s.id, s.status]));
+          updated = serverRows.map((r) => {
+            if (r.type !== "order") return r;
+            const ns = statusByRowId.get(r.id);
+            if (!ns || ns === r.status) return r;
+            const m = orderStatusMap[ns] || { label: ns, color: "bg-gray-100 text-gray-700" };
+            return { ...r, status: ns, status_label: m.label, status_color: m.color };
+          });
+        }
+      }
 
-      setRows(updated);
+      // N'écrase l'état que si quelque chose a réellement changé : évite de
+      // re-rendre tout le tableau et de faire sauter le défilement à chaque sondage.
+      setRows((prev) => sameRowsSnapshot(prev, updated, ["id", "status", "amount", "refunded_at"]) ? prev : updated);
     } catch (err) {
       if (!silent) {
         setRows([]);
@@ -867,7 +892,7 @@ const AdminTransactions = () => {
 
   useEffect(() => {
     load();
-    const id = setInterval(() => load(true), 20000);
+    const id = setInterval(() => load(true), 30000);
     return () => clearInterval(id);
   }, []);
 
@@ -2747,7 +2772,7 @@ const AdminOrders = () => {
     refreshInFlightRef.current = true;
     if (!silent) setLoading(true);
     try {
-      const journal = await adminApiFetch("/api/admin/transactions?limit=all&type=order");
+      const journal = await adminApiFetch("/api/admin/transactions?limit=1000&type=order");
       const list: any[] = (journal.rows || []).map((row: any) => ({
         ...row,
         id: String(row.id).replace(/^o-/, ""),
@@ -2756,7 +2781,7 @@ const AdminOrders = () => {
         order_number: String(row.order_number || row.reference || row.local_order_id || ""),
         service_name: row.detail,
       }));
-      setOrders(list);
+      setOrders((prev) => sameRowsSnapshot(prev, list, ["id", "status", "price"]) ? prev : list);
 
       const map: Record<string, string> = {};
       for (const order of list) map[order.user_id] = order.user_label || order.user_email || String(order.user_id).slice(0, 8);
@@ -2776,7 +2801,7 @@ const AdminOrders = () => {
   useEffect(() => { load(); }, []);
 
   useEffect(() => {
-    const id = window.setInterval(() => { void load(true); }, 20_000);
+    const id = window.setInterval(() => { void load(true); }, 30_000);
     return () => window.clearInterval(id);
   }, []);
 
@@ -5304,7 +5329,7 @@ const AdminTickets = ({ onChanged }: { onChanged?: () => void }) => {
     const map: Record<string, string> = {};
 
     try {
-      const journal = await adminApiFetch("/api/admin/transactions?limit=all&type=order");
+      const journal = await adminApiFetch("/api/admin/transactions?limit=1000&type=order");
       for (const row of journal.rows || []) {
         const localId = String(row.id || "").replace(/^o-/, "");
         if (localIds.includes(localId)) map[`local:${localId}`] = row.status;

@@ -344,7 +344,7 @@ export const DashboardLayout = () => {
         </header>
 
         {/* Page outlet */}
-        <div className="flex-1 p-3 sm:p-4 md:p-6 overflow-auto">
+        <div className="flex-1 p-3 sm:p-4 md:p-6 overflow-y-scroll" style={{ scrollbarGutter: "stable" }}>
           <Outlet />
         </div>
       </main>

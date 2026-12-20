@@ -318,7 +318,7 @@ export default function MyOrders() {
     const onVisible = () => { if (document.visibilityState === "visible") void silentLoad(); };
     document.addEventListener("visibilitychange", onVisible);
     window.addEventListener("focus", silentLoad);
-    const id = setInterval(silentLoad, 1000);
+    const id = setInterval(silentLoad, 15000);
     return () => {
       disposed = true;
       document.removeEventListener("visibilitychange", onVisible);
