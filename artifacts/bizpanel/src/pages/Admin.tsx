@@ -742,6 +742,45 @@ const AdminTransactions = () => {
   const [refunding, setRefunding] = useState<string | null>(null);
   const refreshInFlightRef = useRef(false);
 
+  // Validation manuelle d'un dépôt crypto (crédite le solde USD) depuis le journal.
+  const [cryptoTarget, setCryptoTarget] = useState<TxRow | null>(null);
+  const [cryptoCode, setCryptoCode] = useState("");
+  const [cryptoBusy, setCryptoBusy] = useState(false);
+  const isCryptoDeposit = (r: TxRow) => r.type === "deposit" && (r.payment_provider === "izipay" || r.payment_method === "crypto");
+  const canActCrypto = (r: TxRow) => isCryptoDeposit(r) && ["pending", "irregular", "expired"].includes(r.status);
+  const paymentIdOf = (r: TxRow) => String(r.id).replace(/^p-/, "");
+
+  const confirmCryptoCredit = async () => {
+    if (!cryptoTarget || !cryptoCode.trim()) return;
+    setCryptoBusy(true);
+    try {
+      const res = await adminApiFetch(`/api/admin/deposits/${paymentIdOf(cryptoTarget)}/crypto-credit`, {
+        method: "POST",
+        headers: { "X-Admin-Action-Code": cryptoCode.trim() },
+        body: JSON.stringify({}),
+      });
+      toast.success(res.already_credited
+        ? "Ce dépôt était déjà crédité"
+        : `Solde USD crédité : ${Number(cryptoTarget.amount).toLocaleString("fr-FR", { minimumFractionDigits: 2 })} USD`);
+      setCryptoTarget(null); setCryptoCode("");
+      load();
+    } catch (err: any) {
+      toast.error(err?.message || "Erreur lors du crédit USD");
+    } finally {
+      setCryptoBusy(false);
+    }
+  };
+  const rejectCryptoTx = async (r: TxRow) => {
+    if (!window.confirm("Marquer ce dépôt crypto comme rejeté ?")) return;
+    try {
+      await adminApiFetch(`/api/admin/deposits/${paymentIdOf(r)}/crypto-reject`, { method: "POST", body: JSON.stringify({ status: "rejected" }) });
+      toast.success("Dépôt crypto rejeté");
+      load();
+    } catch (err: any) {
+      toast.error(err?.message || "Erreur lors du rejet");
+    }
+  };
+
   const load = async (silent = false) => {
     if (refreshInFlightRef.current) return;
     refreshInFlightRef.current = true;
@@ -1173,6 +1212,24 @@ const AdminTransactions = () => {
                         >
                           <FileText size={12} /> Facture
                         </button>
+                        {canActCrypto(r) && (
+                          <>
+                            <button
+                              onClick={() => setCryptoTarget(r)}
+                              className="text-green-700 hover:underline font-medium"
+                              title="Valider et créditer le solde USD"
+                            >
+                              Valider
+                            </button>
+                            <button
+                              onClick={() => rejectCryptoTx(r)}
+                              className="text-red-600 hover:underline"
+                              title="Rejeter ce dépôt crypto"
+                            >
+                              Rejeter
+                            </button>
+                          </>
+                        )}
                         {canForceRefund && (
                           <button
                             onClick={async () => {
@@ -1221,6 +1278,46 @@ const AdminTransactions = () => {
       )}
 
       {invoice && <InvoiceModal data={invoice} onClose={() => setInvoice(null)} />}
+
+      {/* Validation manuelle d'un dépôt crypto → crédit du solde USD */}
+      <Dialog open={!!cryptoTarget} onOpenChange={(o) => { if (!o) { setCryptoTarget(null); setCryptoCode(""); } }}>
+        <DialogContent className="max-w-sm">
+          <DialogHeader>
+            <DialogTitle>Créditer le solde USD</DialogTitle>
+            <DialogDescription>
+              Validation manuelle d'un dépôt crypto, sans attendre la confirmation du service de paiement. Ne le faites que si vous avez vérifié vous-même que le dépôt est bien arrivé.
+            </DialogDescription>
+          </DialogHeader>
+          {cryptoTarget && (
+            <div className="space-y-3">
+              <div className="rounded-lg bg-muted p-3 text-sm">
+                <p className="font-bold">{Number(cryptoTarget.amount).toLocaleString("fr-FR", { minimumFractionDigits: 2 })} USD</p>
+                <p className="text-xs text-muted-foreground">{cryptoTarget.user_label}{cryptoTarget.status === "expired" ? " · dépôt expiré" : cryptoTarget.status === "irregular" ? " · écart de montant" : ""}</p>
+                {cryptoTarget.reference && <p className="text-xs text-muted-foreground">Réf: {cryptoTarget.reference}</p>}
+              </div>
+              <div className="space-y-2">
+                <Label className="text-xs">Code de confirmation</Label>
+                <Input
+                  type="password"
+                  value={cryptoCode}
+                  onChange={e => setCryptoCode(e.target.value)}
+                  placeholder="••••••"
+                  autoComplete="off"
+                  className="h-9"
+                  onKeyDown={(e) => { if (e.key === "Enter" && cryptoCode.trim() && !cryptoBusy) confirmCryptoCredit(); }}
+                />
+                <p className="text-xs text-muted-foreground">Le montant est crédité instantanément sur le solde USD du client.</p>
+              </div>
+            </div>
+          )}
+          <DialogFooter>
+            <Button variant="ghost" size="sm" onClick={() => { setCryptoTarget(null); setCryptoCode(""); }}>Annuler</Button>
+            <Button size="sm" onClick={confirmCryptoCredit} disabled={cryptoBusy || !cryptoCode.trim()}>
+              {cryptoBusy ? "Crédit…" : "Créditer le solde USD"}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
     </div>
   );
 };
