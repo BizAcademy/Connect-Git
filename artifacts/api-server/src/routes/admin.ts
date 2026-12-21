@@ -18,7 +18,8 @@ import { BONUS_AMOUNT_FCFA, BONUS_THRESHOLD_FCFA, creditDeposit, markPaymentStat
 import { reconcileBizPayment } from "../lib/bizconnectpay-deposits";
 import { creditCryptoDepositManually, rejectCryptoDeposit } from "../lib/izipay";
 import { deleteOperatorLogo, fetchOperatorLogos, uploadOperatorLogoFile } from "../lib/operator-logos";
-import { listCountries, listAllowedCountries, isAfribapayConfigured } from "../lib/afribapay";
+import { listCountries, listAllowedCountries, isAfribapayConfigured, getPaymentStatus, isSuccessStatus, isFailureStatus } from "../lib/afribapay";
+import { afribapayAmountEnforced } from "../lib/afribapay-verify";
 import { depositGateway } from "../lib/deposit-gateway";
 import multer from "multer";
 import { contentMatchesMime } from "../lib/file-signature";
@@ -519,6 +520,54 @@ router.get("/admin/egress-ip", requireUser, requireAdmin, async (_req, res) => {
     deposit_gateway, gateway_error,
     countries_probe,
   });
+});
+
+// Diagnostic LECTURE SEULE des derniers dépôts AfribaPay : ce que dit la base,
+// ce que répond AfribaPay, et le verdict des contrôles appliqués avant crédit.
+// Ne crédite rien et n'écrit rien.
+router.get("/admin/afribapay-check", requireUser, requireAdmin, async (_req, res) => {
+  const publicUrl = process.env["PUBLIC_API_URL"]
+    || (process.env["REPLIT_DEV_DOMAIN"] ? `https://${process.env["REPLIT_DEV_DOMAIN"]}` : "");
+  const notify_url = publicUrl ? `${publicUrl.replace(/\/+$/, "")}/api/payments/webhook` : null;
+  const enforce_amount = afribapayAmountEnforced();
+  const cut = (v: unknown, n = 600) => { try { return v == null ? null : JSON.stringify(v).slice(0, n); } catch { return null; } };
+  const race = <T,>(p: Promise<T>, ms: number): Promise<T> =>
+    Promise.race([p, new Promise<never>((_, rej) => setTimeout(() => rej(new Error(`délai dépassé (${ms} ms)`)), ms))]);
+
+  const [rows] = await getMysqlPool().execute<RowDataPacket[]>(
+    "SELECT * FROM payments WHERE provider='afribapay' OR method='afribapay' ORDER BY created_at DESC LIMIT 5",
+  );
+  const deposits: unknown[] = [];
+  for (const row of rows) {
+    const amount = row.amount_minor != null ? Number(row.amount_minor) / 100 : null;
+    const charge = row.charge_minor != null ? Number(row.charge_minor) / 100 : null;
+    const local = {
+      order_id: row.order_id ?? null, transaction_id: row.transaction_id ?? null,
+      status: row.status, amount, charge, currency: row.currency ?? null,
+      operator: row.operator ?? null, country: row.country ?? null,
+      credited_at: row.credited_at ?? null, created_at: row.created_at ?? null,
+    };
+    let remote: unknown = null;
+    let remote_error: unknown = null;
+    if (!row.credited_at) {
+      try {
+        const r = await race(getPaymentStatus({ order_id: row.order_id, transaction_id: row.transaction_id }), 12000);
+        const expected = charge ?? amount ?? 0;
+        remote = {
+          status: r.status, amount: r.amount ?? null, order_id: r.order_id ?? null, transaction_id: r.transaction_id ?? null,
+          is_success: isSuccessStatus(r.status), is_failure: isFailureStatus(r.status),
+          amount_ok: typeof r.amount === "number" && Math.round(r.amount) === Math.round(expected),
+          expected_amount: expected,
+          raw: cut(r.raw),
+        };
+      } catch (err) {
+        const e = err as { message?: string; status?: number; payload?: unknown };
+        remote_error = { message: e.message || String(err), status: e.status ?? null, detail: cut(e.payload, 400) };
+      }
+    }
+    deposits.push({ local, remote, remote_error });
+  }
+  return res.json({ notify_url, enforce_amount, deposits });
 });
 
 router.get("/admin/transactions", requireUser, requireAdmin, async (req,res) => {

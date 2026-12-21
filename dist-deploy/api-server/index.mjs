@@ -115963,7 +115963,7 @@ async function requireAdmin(req, res, next) {
 
 // src/routes/health.ts
 var router = (0, import_express.Router)();
-var BUILD_TIME = "2026-12-20T23:39:43.078Z";
+var BUILD_TIME = "2026-12-21T00:05:14.975Z";
 router.get("/healthz", async (_req, res) => {
   try {
     await getMysqlPool().query("SELECT 1");
@@ -119551,6 +119551,34 @@ function isFailureStatus(s) {
   return x === "FAILED";
 }
 
+// src/lib/afribapay-verify.ts
+init_logger();
+function afribapayAmountEnforced() {
+  return process.env["AFRIBAPAY_ENFORCE_AMOUNT"] === "1";
+}
+async function afribapayCreditAllowed(local, remote) {
+  const enforce = afribapayAmountEnforced();
+  let confirmed = remote;
+  if (!confirmed) {
+    try {
+      confirmed = await getPaymentStatus(local);
+    } catch (err) {
+      logger.warn({ err, paymentId: local.id }, "AfribaPay: v\xE9rification du d\xE9p\xF4t impossible");
+      return !enforce;
+    }
+  }
+  const expected = local.charge_amount ?? local.amount;
+  const remoteAmount = confirmed.amount;
+  const statusOk = isSuccessStatus(confirmed.status);
+  const amountOk = typeof remoteAmount === "number" && Number.isFinite(remoteAmount) && Math.round(remoteAmount) === Math.round(expected);
+  if (statusOk && amountOk) return true;
+  logger.error(
+    { paymentId: local.id, expected, remoteAmount, remoteStatus: confirmed.status, enforce },
+    "AfribaPay: d\xE9p\xF4t incoh\xE9rent"
+  );
+  return !enforce;
+}
+
 // src/lib/deposit-gateway.ts
 init_mysql();
 async function depositGateway() {
@@ -120264,6 +120292,63 @@ router3.get("/admin/egress-ip", requireUser, requireAdmin, async (_req, res) => 
     countries_probe
   });
 });
+router3.get("/admin/afribapay-check", requireUser, requireAdmin, async (_req, res) => {
+  const publicUrl = process.env["PUBLIC_API_URL"] || (process.env["REPLIT_DEV_DOMAIN"] ? `https://${process.env["REPLIT_DEV_DOMAIN"]}` : "");
+  const notify_url = publicUrl ? `${publicUrl.replace(/\/+$/, "")}/api/payments/webhook` : null;
+  const enforce_amount = afribapayAmountEnforced();
+  const cut = (v, n = 600) => {
+    try {
+      return v == null ? null : JSON.stringify(v).slice(0, n);
+    } catch {
+      return null;
+    }
+  };
+  const race = (p, ms) => Promise.race([p, new Promise((_, rej) => setTimeout(() => rej(new Error(`d\xE9lai d\xE9pass\xE9 (${ms} ms)`)), ms))]);
+  const [rows] = await getMysqlPool().execute(
+    "SELECT * FROM payments WHERE provider='afribapay' OR method='afribapay' ORDER BY created_at DESC LIMIT 5"
+  );
+  const deposits = [];
+  for (const row of rows) {
+    const amount2 = row.amount_minor != null ? Number(row.amount_minor) / 100 : null;
+    const charge = row.charge_minor != null ? Number(row.charge_minor) / 100 : null;
+    const local = {
+      order_id: row.order_id ?? null,
+      transaction_id: row.transaction_id ?? null,
+      status: row.status,
+      amount: amount2,
+      charge,
+      currency: row.currency ?? null,
+      operator: row.operator ?? null,
+      country: row.country ?? null,
+      credited_at: row.credited_at ?? null,
+      created_at: row.created_at ?? null
+    };
+    let remote = null;
+    let remote_error = null;
+    if (!row.credited_at) {
+      try {
+        const r = await race(getPaymentStatus({ order_id: row.order_id, transaction_id: row.transaction_id }), 12e3);
+        const expected = charge ?? amount2 ?? 0;
+        remote = {
+          status: r.status,
+          amount: r.amount ?? null,
+          order_id: r.order_id ?? null,
+          transaction_id: r.transaction_id ?? null,
+          is_success: isSuccessStatus(r.status),
+          is_failure: isFailureStatus(r.status),
+          amount_ok: typeof r.amount === "number" && Math.round(r.amount) === Math.round(expected),
+          expected_amount: expected,
+          raw: cut(r.raw)
+        };
+      } catch (err) {
+        const e = err;
+        remote_error = { message: e.message || String(err), status: e.status ?? null, detail: cut(e.payload, 400) };
+      }
+    }
+    deposits.push({ local, remote, remote_error });
+  }
+  return res.json({ notify_url, enforce_amount, deposits });
+});
 router3.get("/admin/transactions", requireUser, requireAdmin, async (req, res) => {
   try {
     const limit = String(req.query.limit) === "all" ? 1e5 : Math.min(Math.max(Number(req.query.limit) || 200, 1), 1e3);
@@ -120764,36 +120849,6 @@ var support_default = router4;
 var import_express6 = __toESM(require_express2(), 1);
 init_logger();
 init_deposits();
-
-// src/lib/afribapay-verify.ts
-init_logger();
-function afribapayAmountEnforced() {
-  return process.env["AFRIBAPAY_ENFORCE_AMOUNT"] === "1";
-}
-async function afribapayCreditAllowed(local, remote) {
-  const enforce = afribapayAmountEnforced();
-  let confirmed = remote;
-  if (!confirmed) {
-    try {
-      confirmed = await getPaymentStatus(local);
-    } catch (err) {
-      logger.warn({ err, paymentId: local.id }, "AfribaPay: v\xE9rification du d\xE9p\xF4t impossible");
-      return !enforce;
-    }
-  }
-  const expected = local.charge_amount ?? local.amount;
-  const remoteAmount = confirmed.amount;
-  const statusOk = isSuccessStatus(confirmed.status);
-  const amountOk = typeof remoteAmount === "number" && Number.isFinite(remoteAmount) && Math.round(remoteAmount) === Math.round(expected);
-  if (statusOk && amountOk) return true;
-  logger.error(
-    { paymentId: local.id, expected, remoteAmount, remoteStatus: confirmed.status, enforce },
-    "AfribaPay: d\xE9p\xF4t incoh\xE9rent"
-  );
-  return !enforce;
-}
-
-// src/routes/payments.ts
 init_bizconnectpay();
 
 // src/routes/bizconnectpay.ts
