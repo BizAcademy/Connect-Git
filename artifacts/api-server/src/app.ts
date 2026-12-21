@@ -78,12 +78,14 @@ app.use(helmet({
     useDefaults: false,
     directives: {
       defaultSrc: ["'self'"],
-      scriptSrc: ["'self'", SABITO_ORIGIN, "https://challenges.cloudflare.com"],
+      // Cloudflare Insights (statistiques injectées par Cloudflare) : seule
+      // violation relevée en ligne le 21/12 — à autoriser avant CSP_ENFORCE=1.
+      scriptSrc: ["'self'", SABITO_ORIGIN, "https://challenges.cloudflare.com", "https://static.cloudflareinsights.com"],
       styleSrc: ["'self'", "'unsafe-inline'", "https://fonts.googleapis.com"],
       fontSrc: ["'self'", "data:", "https://fonts.gstatic.com"],
       imgSrc: ["'self'", "data:", "blob:", "https:"],
       mediaSrc: ["'self'", "blob:"],
-      connectSrc: ["'self'", SABITO_ORIGIN, "https://challenges.cloudflare.com"],
+      connectSrc: ["'self'", SABITO_ORIGIN, "https://challenges.cloudflare.com", "https://cloudflareinsights.com"],
       frameSrc: ["'self'", SABITO_ORIGIN, "https://challenges.cloudflare.com"],
       frameAncestors: ["'self'"],
       objectSrc: ["'none'"],
