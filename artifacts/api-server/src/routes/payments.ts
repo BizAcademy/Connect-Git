@@ -136,9 +136,16 @@ function handleAfribapayError(err: unknown, res: import("express").Response) {
   }
   if (err instanceof AfribapayApiError) {
     logger.error({ status: err.status, payload: err.payload }, "AfribaPay API error");
-    // Surface the real AfribaPay message when available (e.g. "This phone number is unavailable for testing purposes")
-    const realMsg = extractAfribapayMessage(err.payload);
-    const userFacingError = realMsg || err.message || "Erreur de paiement";
+    // Le message d'AfribaPay n'est montré au client que pour les erreurs qu'il
+    // peut corriger lui-même (ex. « This phone number is unavailable »).
+    // Sécurité (re-scan 2026-12-21) : pour un problème de configuration (401 :
+    // identifiants/IP refusés), une panne AfribaPay (5xx) ou un souci réseau, on
+    // renvoie un message générique — le vrai message reste dans les journaux.
+    const internal = err.status === 401 || err.status >= 500;
+    const realMsg = internal ? null : extractAfribapayMessage(err.payload);
+    const userFacingError = internal
+      ? "Le service de paiement est momentanément indisponible. Réessayez dans quelques minutes."
+      : (realMsg || err.message || "Erreur de paiement");
     // 503 et non 502 : Cloudflare remplace toute réponse 502 de l'origine par sa
     // propre page HTML, que le front ne peut pas lire (« Unexpected token '<' »).
     // Un 503 est transmis tel quel, avec notre message d'erreur en JSON.

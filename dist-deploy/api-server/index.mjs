@@ -49928,7 +49928,7 @@ function decryptNotification(value) {
   const parts = value.split(".");
   if (parts.length !== 3) throw new Error("Invalid encrypted notification");
   const [iv, tag, body] = parts.map((part) => Buffer.from(part, "base64"));
-  const decipher = createDecipheriv("aes-256-gcm", encryptionKey(), iv);
+  const decipher = createDecipheriv("aes-256-gcm", encryptionKey(), iv, { authTagLength: 16 });
   decipher.setAuthTag(tag);
   return JSON.parse(Buffer.concat([decipher.update(body), decipher.final()]).toString("utf8"));
 }
@@ -115963,7 +115963,7 @@ async function requireAdmin(req, res, next) {
 
 // src/routes/health.ts
 var router = (0, import_express.Router)();
-var BUILD_TIME = "2026-12-21T00:12:20.023Z";
+var BUILD_TIME = "2026-12-21T11:15:50.317Z";
 router.get("/healthz", async (_req, res) => {
   try {
     await getMysqlPool().query("SELECT 1");
@@ -118892,7 +118892,7 @@ async function reconcileCryptoPayment(paymentId) {
     conn.release();
   }
 }
-async function creditCryptoDepositManually(paymentId, actorUserId) {
+async function creditCryptoDepositManually(paymentId, actorUserId, amountUsdOverride) {
   const conn = await getMysqlPool().getConnection();
   try {
     await conn.beginTransaction();
@@ -118910,10 +118910,22 @@ async function creditCryptoDepositManually(paymentId, actorUserId) {
       await conn.commit();
       return { ok: true, alreadyCredited: true, amountUsd: 0, newBalanceUsd: null };
     }
-    const amountMinor = Number(row.amount_minor);
-    if (!Number.isFinite(amountMinor) || amountMinor <= 0) {
+    const requestedMinor = Number(row.amount_minor);
+    if (!Number.isFinite(requestedMinor) || requestedMinor <= 0) {
       await conn.rollback();
       return { ok: false, error: "Montant de d\xE9p\xF4t invalide", status: 400 };
+    }
+    let amountMinor = requestedMinor;
+    if (amountUsdOverride !== void 0) {
+      const m = Math.round(Number(amountUsdOverride) * 100);
+      if (!Number.isFinite(m) || m <= 0 || m > requestedMinor) {
+        await conn.rollback();
+        return { ok: false, error: `Montant invalide : entre 0,01 et ${(requestedMinor / 100).toFixed(2)} USD`, status: 400 };
+      }
+      amountMinor = m;
+    } else if (String(row.status) === "irregular") {
+      await conn.rollback();
+      return { ok: false, error: "\xC9cart de montant : indiquez le montant r\xE9ellement re\xE7u avant de cr\xE9diter", status: 400 };
     }
     const [profiles] = await conn.execute("SELECT balance_usd_minor,username FROM profiles WHERE user_id=? FOR UPDATE", [row.user_id]);
     if (!profiles[0]) {
@@ -119111,12 +119123,11 @@ async function afribapayFetch(url, init = {}) {
   const controller = new AbortController();
   const timer5 = setTimeout(() => controller.abort(), AFRIBAPAY_TIMEOUT_MS);
   try {
-    const r = await (0, import_undici.fetch)(url, {
+    return await globalThis.fetch(url, {
       ...init,
       signal: controller.signal,
       dispatcher: afribapayIpv4Agent
     });
-    return r;
   } catch (err) {
     if (err?.name === "AbortError") {
       throw new AfribapayApiError(504, null, "Le service de paiement met trop de temps \xE0 r\xE9pondre");
@@ -119855,6 +119866,9 @@ var actionCodeLimiter = rate_limit_default({
   windowMs: 15 * 6e4,
   max: 10,
   skipSuccessfulRequests: true,
+  // Ne compter que les MAUVAIS codes d'action (403) : une simple erreur de
+  // saisie (montant invalide → 400) ne doit pas bloquer l'admin 15 minutes.
+  requestWasSuccessful: (_req, res) => res.statusCode !== 403,
   keyGenerator: (req) => `admin-action:${req.userId ?? "anonymous"}`,
   standardHeaders: true,
   legacyHeaders: false,
@@ -120222,7 +120236,9 @@ router3.post("/admin/deposits/:id/status", requireUser, requireAdmin, async (req
 });
 router3.post("/admin/deposits/:id/credit-bonus", requireUser, requireAdmin, async (_req, res) => res.status(409).json({ error: "Le cr\xE9dit de bonus doit \xEAtre trait\xE9 par le service de paiement" }));
 router3.post("/admin/deposits/:id/crypto-credit", requireUser, requireAdmin, actionCodeLimiter, actionCode, async (req, res) => {
-  const result = await creditCryptoDepositManually(String(req.params.id), req.userId);
+  const rawAmount = req.body?.amount_usd;
+  const override = rawAmount === void 0 || rawAmount === null || rawAmount === "" ? void 0 : Number(rawAmount);
+  const result = await creditCryptoDepositManually(String(req.params.id), req.userId, override);
   return result.ok ? res.json({ ok: true, already_credited: result.alreadyCredited, amount_usd: result.amountUsd, new_balance_usd: result.newBalanceUsd }) : res.status(result.status ?? 500).json({ error: result.error });
 });
 router3.post("/admin/deposits/:id/crypto-reject", requireUser, requireAdmin, async (req, res) => {
@@ -121129,8 +121145,9 @@ function handleAfribapayError(err, res) {
   }
   if (err instanceof AfribapayApiError) {
     logger.error({ status: err.status, payload: err.payload }, "AfribaPay API error");
-    const realMsg = extractAfribapayMessage(err.payload);
-    const userFacingError = realMsg || err.message || "Erreur de paiement";
+    const internal = err.status === 401 || err.status >= 500;
+    const realMsg = internal ? null : extractAfribapayMessage(err.payload);
+    const userFacingError = internal ? "Le service de paiement est momentan\xE9ment indisponible. R\xE9essayez dans quelques minutes." : realMsg || err.message || "Erreur de paiement";
     const httpStatus = err.status === 404 || err.status === 403 ? 400 : 503;
     return res.status(httpStatus).json({ error: userFacingError });
   }
@@ -122348,7 +122365,7 @@ function decryptTotpSecret(stored) {
   if (!key2 || !stored.startsWith("v1:")) return null;
   try {
     const raw = Buffer.from(stored.slice(3), "base64url");
-    const decipher = crypto17.createDecipheriv("aes-256-gcm", key2, raw.subarray(0, 12));
+    const decipher = crypto17.createDecipheriv("aes-256-gcm", key2, raw.subarray(0, 12), { authTagLength: 16 });
     decipher.setAuthTag(raw.subarray(12, 28));
     return Buffer.concat([decipher.update(raw.subarray(28)), decipher.final()]).toString("utf8");
   } catch {

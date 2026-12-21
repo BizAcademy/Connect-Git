@@ -761,23 +761,32 @@ const AdminTransactions = () => {
   // Validation manuelle d'un dépôt crypto (crédite le solde USD) depuis le journal.
   const [cryptoTarget, setCryptoTarget] = useState<TxRow | null>(null);
   const [cryptoCode, setCryptoCode] = useState("");
+  const [cryptoAmount, setCryptoAmount] = useState("");
   const [cryptoBusy, setCryptoBusy] = useState(false);
   const isCryptoDeposit = (r: TxRow) => r.type === "deposit" && (r.payment_provider === "izipay" || r.payment_method === "crypto");
   const canActCrypto = (r: TxRow) => isCryptoDeposit(r) && ["pending", "irregular", "expired"].includes(r.status);
   const paymentIdOf = (r: TxRow) => String(r.id).replace(/^p-/, "");
+  // Écart de montant : champ vide pour forcer la saisie du montant réellement reçu.
+  useEffect(() => {
+    if (!cryptoTarget) { setCryptoAmount(""); return; }
+    setCryptoAmount(cryptoTarget.status === "irregular" ? "" : String(Number(cryptoTarget.amount)));
+  }, [cryptoTarget]);
+  const cryptoAmountValue = Number(cryptoAmount.replace(",", "."));
+  const cryptoAmountOk = !!cryptoTarget && cryptoAmount.trim() !== "" && Number.isFinite(cryptoAmountValue)
+    && cryptoAmountValue > 0 && cryptoAmountValue <= Number(cryptoTarget.amount) + 1e-9;
 
   const confirmCryptoCredit = async () => {
-    if (!cryptoTarget || !cryptoCode.trim()) return;
+    if (!cryptoTarget || !cryptoCode.trim() || !cryptoAmountOk) return;
     setCryptoBusy(true);
     try {
       const res = await adminApiFetch(`/api/admin/deposits/${paymentIdOf(cryptoTarget)}/crypto-credit`, {
         method: "POST",
         headers: { "X-Admin-Action-Code": cryptoCode.trim() },
-        body: JSON.stringify({}),
+        body: JSON.stringify({ amount_usd: cryptoAmountValue }),
       });
       toast.success(res.already_credited
         ? "Ce dépôt était déjà crédité"
-        : `Solde USD crédité : ${Number(cryptoTarget.amount).toLocaleString("fr-FR", { minimumFractionDigits: 2 })} USD`);
+        : `Solde USD crédité : ${Number(res.amount_usd ?? cryptoAmountValue).toLocaleString("fr-FR", { minimumFractionDigits: 2 })} USD`);
       setCryptoTarget(null); setCryptoCode("");
       load();
     } catch (err: any) {
@@ -1321,6 +1330,24 @@ const AdminTransactions = () => {
                 {cryptoTarget.reference && <p className="text-xs text-muted-foreground">Réf: {cryptoTarget.reference}</p>}
               </div>
               <div className="space-y-2">
+                <Label className="text-xs">Montant à créditer (USD)</Label>
+                <Input
+                  type="number" inputMode="decimal" min={0.01} step="0.01" max={Number(cryptoTarget.amount)}
+                  value={cryptoAmount}
+                  onChange={e => setCryptoAmount(e.target.value)}
+                  placeholder={cryptoTarget.status === "irregular" ? "Montant réellement reçu" : ""}
+                  className="h-9"
+                />
+                {cryptoTarget.status === "irregular" ? (
+                  <p className="text-xs text-amber-700">Écart de montant : le client n'a pas payé le montant demandé. Saisissez le montant réellement reçu (visible dans votre tableau de bord IziChange Pay), au maximum {Number(cryptoTarget.amount).toLocaleString("fr-FR", { minimumFractionDigits: 2 })} USD.</p>
+                ) : (
+                  <p className="text-xs text-muted-foreground">Pré-rempli avec le montant demandé. Réduisez-le si vous avez reçu moins.</p>
+                )}
+                {cryptoAmount.trim() !== "" && !cryptoAmountOk && (
+                  <p className="text-xs text-red-600">Montant invalide : entre 0,01 et {Number(cryptoTarget.amount).toLocaleString("fr-FR", { minimumFractionDigits: 2 })} USD.</p>
+                )}
+              </div>
+              <div className="space-y-2">
                 <Label className="text-xs">Code de confirmation</Label>
                 <Input
                   type="password"
@@ -1329,7 +1356,7 @@ const AdminTransactions = () => {
                   placeholder="••••••"
                   autoComplete="off"
                   className="h-9"
-                  onKeyDown={(e) => { if (e.key === "Enter" && cryptoCode.trim() && !cryptoBusy) confirmCryptoCredit(); }}
+                  onKeyDown={(e) => { if (e.key === "Enter" && cryptoCode.trim() && cryptoAmountOk && !cryptoBusy) confirmCryptoCredit(); }}
                 />
                 <p className="text-xs text-muted-foreground">Le montant est crédité instantanément sur le solde USD du client.</p>
               </div>
@@ -1337,7 +1364,7 @@ const AdminTransactions = () => {
           )}
           <DialogFooter>
             <Button variant="ghost" size="sm" onClick={() => { setCryptoTarget(null); setCryptoCode(""); }}>Annuler</Button>
-            <Button size="sm" onClick={confirmCryptoCredit} disabled={cryptoBusy || !cryptoCode.trim()}>
+            <Button size="sm" onClick={confirmCryptoCredit} disabled={cryptoBusy || !cryptoCode.trim() || !cryptoAmountOk}>
               {cryptoBusy ? "Crédit…" : "Créditer le solde USD"}
             </Button>
           </DialogFooter>
@@ -3028,20 +3055,29 @@ const AdminPayments = () => {
   // Validation manuelle d'un dépôt crypto : demande le code d'action admin.
   const [cryptoTarget, setCryptoTarget] = useState<any | null>(null);
   const [actionCode, setActionCode] = useState("");
+  const [cryptoAmount, setCryptoAmount] = useState("");
   const [cryptoBusy, setCryptoBusy] = useState(false);
+  // Écart de montant : champ vide pour forcer la saisie du montant réellement reçu.
+  useEffect(() => {
+    if (!cryptoTarget) { setCryptoAmount(""); return; }
+    setCryptoAmount(cryptoTarget.status === "irregular" ? "" : String(Number(cryptoTarget.amount)));
+  }, [cryptoTarget]);
+  const cryptoAmountValue = Number(cryptoAmount.replace(",", "."));
+  const cryptoAmountOk = !!cryptoTarget && cryptoAmount.trim() !== "" && Number.isFinite(cryptoAmountValue)
+    && cryptoAmountValue > 0 && cryptoAmountValue <= Number(cryptoTarget.amount) + 1e-9;
 
   const confirmCryptoCredit = async () => {
-    if (!cryptoTarget || !actionCode.trim()) return;
+    if (!cryptoTarget || !actionCode.trim() || !cryptoAmountOk) return;
     setCryptoBusy(true);
     try {
       const r = await adminApiFetch(`/api/admin/deposits/${cryptoTarget.id}/crypto-credit`, {
         method: "POST",
         headers: { "X-Admin-Action-Code": actionCode.trim() },
-        body: JSON.stringify({}),
+        body: JSON.stringify({ amount_usd: cryptoAmountValue }),
       });
       toast.success(r.already_credited
         ? "Ce dépôt était déjà crédité"
-        : `Solde USD crédité : ${Number(cryptoTarget.amount).toLocaleString("fr-FR", { minimumFractionDigits: 2 })} USD`);
+        : `Solde USD crédité : ${Number(r.amount_usd ?? cryptoAmountValue).toLocaleString("fr-FR", { minimumFractionDigits: 2 })} USD`);
       setCryptoTarget(null); setActionCode("");
       load();
     } catch (err: any) {
@@ -3112,8 +3148,26 @@ const AdminPayments = () => {
             <div className="space-y-3">
               <div className="rounded-lg bg-muted p-3 text-sm">
                 <p className="font-bold">{Number(cryptoTarget.amount).toLocaleString("fr-FR", { minimumFractionDigits: 2 })} USD</p>
-                <p className="text-xs text-muted-foreground">{(cryptoTarget.profiles as any)?.username}</p>
+                <p className="text-xs text-muted-foreground">{(cryptoTarget.profiles as any)?.username}{cryptoTarget.status === "expired" ? " · dépôt expiré" : cryptoTarget.status === "irregular" ? " · écart de montant" : ""}</p>
                 {cryptoTarget.reference && <p className="text-xs text-muted-foreground">Réf: {cryptoTarget.reference}</p>}
+              </div>
+              <div className="space-y-2">
+                <Label className="text-xs">Montant à créditer (USD)</Label>
+                <Input
+                  type="number" inputMode="decimal" min={0.01} step="0.01" max={Number(cryptoTarget.amount)}
+                  value={cryptoAmount}
+                  onChange={e => setCryptoAmount(e.target.value)}
+                  placeholder={cryptoTarget.status === "irregular" ? "Montant réellement reçu" : ""}
+                  className="h-9"
+                />
+                {cryptoTarget.status === "irregular" ? (
+                  <p className="text-xs text-amber-700">Écart de montant : le client n'a pas payé le montant demandé. Saisissez le montant réellement reçu (visible dans votre tableau de bord IziChange Pay), au maximum {Number(cryptoTarget.amount).toLocaleString("fr-FR", { minimumFractionDigits: 2 })} USD.</p>
+                ) : (
+                  <p className="text-xs text-muted-foreground">Pré-rempli avec le montant demandé. Réduisez-le si vous avez reçu moins.</p>
+                )}
+                {cryptoAmount.trim() !== "" && !cryptoAmountOk && (
+                  <p className="text-xs text-red-600">Montant invalide : entre 0,01 et {Number(cryptoTarget.amount).toLocaleString("fr-FR", { minimumFractionDigits: 2 })} USD.</p>
+                )}
               </div>
               <div className="space-y-2">
                 <Label className="text-xs">Code de confirmation</Label>
@@ -3124,7 +3178,7 @@ const AdminPayments = () => {
                   placeholder="••••••"
                   autoComplete="off"
                   className="h-9"
-                  onKeyDown={(e) => { if (e.key === "Enter" && actionCode.trim() && !cryptoBusy) confirmCryptoCredit(); }}
+                  onKeyDown={(e) => { if (e.key === "Enter" && actionCode.trim() && cryptoAmountOk && !cryptoBusy) confirmCryptoCredit(); }}
                 />
                 <p className="text-xs text-muted-foreground">Le montant est crédité instantanément sur le solde USD du client.</p>
               </div>
@@ -3132,7 +3186,7 @@ const AdminPayments = () => {
           )}
           <DialogFooter>
             <Button variant="ghost" size="sm" onClick={() => { setCryptoTarget(null); setActionCode(""); }}>Annuler</Button>
-            <Button size="sm" onClick={confirmCryptoCredit} disabled={cryptoBusy || !actionCode.trim()}>
+            <Button size="sm" onClick={confirmCryptoCredit} disabled={cryptoBusy || !actionCode.trim() || !cryptoAmountOk}>
               {cryptoBusy ? "Crédit…" : "Créditer le solde USD"}
             </Button>
           </DialogFooter>

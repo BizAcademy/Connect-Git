@@ -208,6 +208,9 @@ const actionCodeLimiter = rateLimit({
   windowMs: 15 * 60_000,
   max: 10,
   skipSuccessfulRequests: true,
+  // Ne compter que les MAUVAIS codes d'action (403) : une simple erreur de
+  // saisie (montant invalide → 400) ne doit pas bloquer l'admin 15 minutes.
+  requestWasSuccessful: (_req, res) => res.statusCode !== 403,
   keyGenerator: (req) => `admin-action:${(req as AuthedRequest).userId ?? "anonymous"}`,
   standardHeaders: true,
   legacyHeaders: false,
@@ -443,7 +446,9 @@ router.post("/admin/deposits/:id/credit-bonus", requireUser, requireAdmin, async
 // Validation manuelle d'un dépôt crypto : crédite le solde USD. Action sensible
 // (contourne la vérification automatique du service de paiement) → code d'action.
 router.post("/admin/deposits/:id/crypto-credit", requireUser, requireAdmin, actionCodeLimiter, actionCode, async (req: AuthedRequest, res) => {
-  const result = await creditCryptoDepositManually(String(req.params.id), req.userId!);
+  const rawAmount = req.body?.amount_usd;
+  const override = rawAmount === undefined || rawAmount === null || rawAmount === "" ? undefined : Number(rawAmount);
+  const result = await creditCryptoDepositManually(String(req.params.id), req.userId!, override);
   return result.ok
     ? res.json({ ok: true, already_credited: result.alreadyCredited, amount_usd: result.amountUsd, new_balance_usd: result.newBalanceUsd })
     : res.status(result.status ?? 500).json({ error: result.error });

@@ -228,7 +228,11 @@ export interface ManualCryptoCreditResult {
  * et la contrainte « solde jamais négatif » reste respect\u00e9e (on ajoute).
  * Cette route est prot\u00e9g\u00e9e par le code d'action admin c\u00f4t\u00e9 route.
  */
-export async function creditCryptoDepositManually(paymentId: string, actorUserId: string): Promise<ManualCryptoCreditResult> {
+export async function creditCryptoDepositManually(
+  paymentId: string,
+  actorUserId: string,
+  amountUsdOverride?: number,
+): Promise<ManualCryptoCreditResult> {
   const conn = await getMysqlPool().getConnection();
   try {
     await conn.beginTransaction();
@@ -237,8 +241,24 @@ export async function creditCryptoDepositManually(paymentId: string, actorUserId
     if (!row) { await conn.rollback(); return { ok: false, error: "Paiement introuvable", status: 404 }; }
     if (row.provider !== "izipay") { await conn.rollback(); return { ok: false, error: "Ce dépôt n'est pas un dépôt crypto", status: 400 }; }
     if (row.credited_at) { await conn.commit(); return { ok: true, alreadyCredited: true, amountUsd: 0, newBalanceUsd: null }; }
-    const amountMinor = Number(row.amount_minor);
-    if (!Number.isFinite(amountMinor) || amountMinor <= 0) { await conn.rollback(); return { ok: false, error: "Montant de dépôt invalide", status: 400 }; }
+    const requestedMinor = Number(row.amount_minor);
+    if (!Number.isFinite(requestedMinor) || requestedMinor <= 0) { await conn.rollback(); return { ok: false, error: "Montant de dépôt invalide", status: 400 }; }
+    // Sécurité (re-scan 2026-12-21) : sur un « écart de montant », le client a payé
+    // un montant DIFFÉRENT de celui demandé. Créditer le montant demandé pouvait
+    // donner plus que ce qui a été reçu. L'admin doit alors saisir le montant
+    // réellement reçu (visible chez IziChange Pay), plafonné au montant demandé.
+    let amountMinor = requestedMinor;
+    if (amountUsdOverride !== undefined) {
+      const m = Math.round(Number(amountUsdOverride) * 100);
+      if (!Number.isFinite(m) || m <= 0 || m > requestedMinor) {
+        await conn.rollback();
+        return { ok: false, error: `Montant invalide : entre 0,01 et ${(requestedMinor / 100).toFixed(2)} USD`, status: 400 };
+      }
+      amountMinor = m;
+    } else if (String(row.status) === "irregular") {
+      await conn.rollback();
+      return { ok: false, error: "Écart de montant : indiquez le montant réellement reçu avant de créditer", status: 400 };
+    }
     const [profiles] = await conn.execute<RowDataPacket[]>("SELECT balance_usd_minor,username FROM profiles WHERE user_id=? FOR UPDATE", [row.user_id]);
     if (!profiles[0]) { await conn.rollback(); return { ok: false, error: "Profil introuvable", status: 404 }; }
     const before = Number(profiles[0].balance_usd_minor); const after = before + amountMinor;

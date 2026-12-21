@@ -45,7 +45,7 @@ export function decryptNotification(value: string): NotificationEmail {
   const parts = value.split(".");
   if (parts.length !== 3) throw new Error("Invalid encrypted notification");
   const [iv, tag, body] = parts.map(part => Buffer.from(part, "base64"));
-  const decipher = createDecipheriv("aes-256-gcm", encryptionKey(), iv!);
+  const decipher = createDecipheriv("aes-256-gcm", encryptionKey(), iv!, { authTagLength: 16 });
   decipher.setAuthTag(tag!);
   return JSON.parse(Buffer.concat([decipher.update(body!), decipher.final()]).toString("utf8"));
 }

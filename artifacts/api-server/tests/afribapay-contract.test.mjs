@@ -1,13 +1,15 @@
 import assert from "node:assert/strict";
 import { test, after } from "node:test";
 import { build } from "esbuild";
-import { mkdtemp, rm, readFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { mkdir, mkdtemp, rm, readFile } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
-const directory = await mkdtemp(path.join(tmpdir(), "bb-afribapay-"));
 const root = fileURLToPath(new URL("..", import.meta.url));
+// Dossier temporaire DANS le paquet : les dépendances externes du bundle
+// (undici, mysql2…) se résolvent alors depuis node_modules du serveur.
+await mkdir(path.join(root, "node_modules", ".cache"), { recursive: true });
+const directory = await mkdtemp(path.join(root, "node_modules", ".cache", "bb-afribapay-"));
 const bundle = path.join(directory, "test.mjs");
 await build({
   stdin: {

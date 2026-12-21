@@ -1,6 +1,6 @@
 import crypto from "node:crypto";
 import type { RowDataPacket } from "mysql2/promise";
-import { Agent, fetch as undiciFetch } from "undici";
+import { Agent } from "undici";
 import { logger } from "./logger";
 import { getMysqlPool } from "./mysql";
 import {
@@ -82,12 +82,14 @@ async function afribapayFetch(url: string, init: RequestInit = {}): Promise<Resp
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), AFRIBAPAY_TIMEOUT_MS);
   try {
-    const r = await undiciFetch(url, {
-      ...(init as Record<string, unknown>),
+    // fetch intégré à Node (undici 6.x) + agent IPv4 passé en `dispatcher` :
+    // même comportement réseau, et les tests peuvent toujours remplacer
+    // globalThis.fetch pour simuler AfribaPay.
+    return await globalThis.fetch(url, {
+      ...init,
       signal: controller.signal,
       dispatcher: afribapayIpv4Agent,
-    } as Parameters<typeof undiciFetch>[1]);
-    return r as unknown as Response;
+    } as RequestInit);
   } catch (err) {
     if ((err as { name?: string } | null)?.name === "AbortError") {
       throw new AfribapayApiError(504, null, "Le service de paiement met trop de temps à répondre");
