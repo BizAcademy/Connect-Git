@@ -115963,7 +115963,7 @@ async function requireAdmin(req, res, next) {
 
 // src/routes/health.ts
 var router = (0, import_express.Router)();
-var BUILD_TIME = "2026-12-21T00:05:14.975Z";
+var BUILD_TIME = "2026-12-21T00:12:20.023Z";
 router.get("/healthz", async (_req, res) => {
   try {
     await getMysqlPool().query("SELECT 1");
@@ -119480,6 +119480,13 @@ async function requestOtp(params) {
     throw err;
   }
 }
+function afribapayGrossAmount(inner) {
+  for (const key2 of ["original_amount", "amount_total", "amount"]) {
+    const v = inner?.[key2];
+    if (v != null && v !== "" && Number.isFinite(Number(v))) return Number(v);
+  }
+  return void 0;
+}
 async function getStatus(identifier, lookupBy = /^(PIM|POM)[A-Za-z0-9_-]+$/.test(identifier) ? "transaction_id" : "order_id") {
   if (!identifier || lookupBy === "transaction_id" && !/^(PIM|POM)[A-Za-z0-9_-]+$/.test(identifier)) {
     throw new AfribapayApiError(400, null, "Identifiant de transaction AfribaPAY invalide");
@@ -119501,6 +119508,7 @@ async function getStatus(identifier, lookupBy = /^(PIM|POM)[A-Za-z0-9_-]+$/.test
             transaction_id: inner2.transaction_id || inner2.transactionId || fallbackTransactionId,
             order_id: inner2.order_id || fallbackOrderId,
             amount: inner2.amount != null ? Number(inner2.amount) : void 0,
+            gross_amount: afribapayGrossAmount(inner2),
             raw: p
           };
         }
@@ -119514,6 +119522,7 @@ async function getStatus(identifier, lookupBy = /^(PIM|POM)[A-Za-z0-9_-]+$/.test
     transaction_id: inner?.transaction_id || inner?.transactionId || fallbackTransactionId,
     order_id: inner?.order_id || fallbackOrderId,
     amount: inner?.amount != null ? Number(inner.amount) : void 0,
+    gross_amount: afribapayGrossAmount(inner),
     raw: data
   };
 }
@@ -119568,7 +119577,7 @@ async function afribapayCreditAllowed(local, remote) {
     }
   }
   const expected = local.charge_amount ?? local.amount;
-  const remoteAmount = confirmed.amount;
+  const remoteAmount = confirmed.gross_amount ?? confirmed.amount;
   const statusOk = isSuccessStatus(confirmed.status);
   const amountOk = typeof remoteAmount === "number" && Number.isFinite(remoteAmount) && Math.round(remoteAmount) === Math.round(expected);
   if (statusOk && amountOk) return true;
@@ -120329,14 +120338,16 @@ router3.get("/admin/afribapay-check", requireUser, requireAdmin, async (_req, re
       try {
         const r = await race(getPaymentStatus({ order_id: row.order_id, transaction_id: row.transaction_id }), 12e3);
         const expected = charge ?? amount2 ?? 0;
+        const gross = r.gross_amount ?? r.amount;
         remote = {
           status: r.status,
           amount: r.amount ?? null,
+          gross_amount: gross ?? null,
           order_id: r.order_id ?? null,
           transaction_id: r.transaction_id ?? null,
           is_success: isSuccessStatus(r.status),
           is_failure: isFailureStatus(r.status),
-          amount_ok: typeof r.amount === "number" && Math.round(r.amount) === Math.round(expected),
+          amount_ok: typeof gross === "number" && Math.round(gross) === Math.round(expected),
           expected_amount: expected,
           raw: cut(r.raw)
         };

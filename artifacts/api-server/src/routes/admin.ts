@@ -553,10 +553,12 @@ router.get("/admin/afribapay-check", requireUser, requireAdmin, async (_req, res
       try {
         const r = await race(getPaymentStatus({ order_id: row.order_id, transaction_id: row.transaction_id }), 12000);
         const expected = charge ?? amount ?? 0;
+        const gross = r.gross_amount ?? r.amount;
         remote = {
-          status: r.status, amount: r.amount ?? null, order_id: r.order_id ?? null, transaction_id: r.transaction_id ?? null,
+          status: r.status, amount: r.amount ?? null, gross_amount: gross ?? null,
+          order_id: r.order_id ?? null, transaction_id: r.transaction_id ?? null,
           is_success: isSuccessStatus(r.status), is_failure: isFailureStatus(r.status),
-          amount_ok: typeof r.amount === "number" && Math.round(r.amount) === Math.round(expected),
+          amount_ok: typeof gross === "number" && Math.round(gross) === Math.round(expected),
           expected_amount: expected,
           raw: cut(r.raw),
         };

@@ -37,7 +37,10 @@ export async function afribapayCreditAllowed(local: LocalPayment, remote?: Statu
     }
   }
   const expected = local.charge_amount ?? local.amount;
-  const remoteAmount = confirmed.amount;
+  // Montant BRUT débité au client (original_amount), et non `amount` qui est le
+  // net après frais AfribaPay : comparer le net (988) au montant facturé (1020)
+  // bloquait à tort tous les dépôts réussis quand AFRIBAPAY_ENFORCE_AMOUNT=1.
+  const remoteAmount = confirmed.gross_amount ?? confirmed.amount;
   const statusOk = isSuccessStatus(confirmed.status);
   const amountOk = typeof remoteAmount === "number" && Number.isFinite(remoteAmount)
     && Math.round(remoteAmount) === Math.round(expected);

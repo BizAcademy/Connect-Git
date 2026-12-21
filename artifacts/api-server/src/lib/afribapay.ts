@@ -588,8 +588,22 @@ export interface StatusResponse {
   status: string;     // raw provider status
   transaction_id?: string;
   order_id?: string;
+  /** Champ `amount` d'AfribaPay = montant NET reçu par le marchand, après les
+   *  frais/taxes AfribaPay (ex. 988 pour 1020 débités). */
   amount?: number;
+  /** Montant BRUT débité au client (original_amount, sinon amount_total).
+   *  C'est lui qu'il faut comparer au montant facturé (charge) avant crédit. */
+  gross_amount?: number;
   raw?: unknown;
+}
+
+/** Montant brut débité au client, selon les champs renvoyés par AfribaPay. */
+function afribapayGrossAmount(inner: Record<string, unknown> | null | undefined): number | undefined {
+  for (const key of ["original_amount", "amount_total", "amount"]) {
+    const v = inner?.[key];
+    if (v != null && v !== "" && Number.isFinite(Number(v))) return Number(v);
+  }
+  return undefined;
 }
 
 export type StatusLookupBy = "order_id" | "transaction_id";
@@ -620,6 +634,7 @@ export async function getStatus(
             transaction_id: (inner as any).transaction_id || (inner as any).transactionId || fallbackTransactionId,
             order_id: (inner as any).order_id || fallbackOrderId,
             amount: (inner as any).amount != null ? Number((inner as any).amount) : undefined,
+            gross_amount: afribapayGrossAmount(inner as Record<string, unknown>),
             raw: p,
           };
         }
@@ -633,6 +648,7 @@ export async function getStatus(
     transaction_id: inner?.transaction_id || inner?.transactionId || fallbackTransactionId,
     order_id: inner?.order_id || fallbackOrderId,
     amount: inner?.amount != null ? Number(inner.amount) : undefined,
+    gross_amount: afribapayGrossAmount(inner),
     raw: data,
   };
 }
